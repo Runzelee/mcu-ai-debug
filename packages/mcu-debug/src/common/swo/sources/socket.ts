@@ -210,10 +210,7 @@ export class SocketSWOSource extends EventEmitter implements SWORTTSource {
 }
 
 export class SocketIOSource extends SocketSWOSource {
-    constructor(
-        tcpPort: string,
-        decoderSpec?: DecoderSpec,
-    ) {
+    constructor(tcpPort: string, decoderSpec?: DecoderSpec) {
         super(tcpPort, decoderSpec);
     }
 
@@ -233,7 +230,10 @@ export class SocketRTTSource extends SocketIOSource {
     constructor(
         public readonly channel: number,
         tcpPort: string,
-        decoderSpec: DecoderSpec,
+        // Optional, as it is on the base class: `createRTTSource` passes nothing when built-in
+        // RTT is in use (the debug adapter runs the pre-decoder there instead), and
+        // `RTTPipeSource` runs its own program rather than this one.
+        decoderSpec?: DecoderSpec,
     ) {
         super(tcpPort, decoderSpec);
     }
@@ -267,20 +267,25 @@ export class SocketUARTSource extends SocketIOSource {
 }
 
 export class JLinkSocketRTTSource extends SocketRTTSource {
-    constructor(
-        channel: number,
-        tcpPort: string,
-        decoderSpec: DecoderSpec,
-    ) {
+    constructor(channel: number, tcpPort: string, decoderSpec?: DecoderSpec) {
         super(channel, tcpPort, decoderSpec);
 
         // When the TCP connection to the RTT port is established, send config commands
         // within 100ms to configure the RTT channel.  See
         // https://wiki.segger.com/RTT#SEGGER_TELNET_Config_String for more information
         // on the config string format.
-        this.on("connected", () => {
-            this.write(`$$SEGGER_TELNET_ConfigStr=RTTCh;${channel}$$`);
-        });
+        //
+        // **Only for a non-zero channel.** J-Link's single RTT telnet port already serves channel 0,
+        // so `RTTCh;0` selects what is already selected. Sending it anyway is 35 bytes written *into*
+        // an RTT channel for no reason -- and when the port is served by our own built-in RTT rather
+        // than J-Link, those 35 bytes become RTT input and are written to the target. Seen on
+        // hardware as `X804a1c,23:$$SEGGER_TELNET_ConfigStr=RTTCh;0$$`, to an address derived from
+        // memory that was never a descriptor, acknowledged `OK` by the gdb-server.
+        if (channel !== 0) {
+            this.on("connected", () => {
+                this.write(`$$SEGGER_TELNET_ConfigStr=RTTCh;${channel}$$`);
+            });
+        }
     }
 }
 
@@ -422,7 +427,7 @@ export class PeMicroSocketSource extends SocketSWOSource {
         this.write(JSON.stringify(resumePipe));
     }
 
-    constructor(tcpPort: string, decoderSpec: DecoderSpec) {
+    constructor(tcpPort: string, decoderSpec?: DecoderSpec) {
         super(tcpPort, decoderSpec);
         this.on("connected", () => {
             // When we connect we need to start a sequence of commands to configure the SWO stream.

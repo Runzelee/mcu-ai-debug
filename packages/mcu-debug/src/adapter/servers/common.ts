@@ -52,6 +52,27 @@ export class CustomStoppedEvent extends Event implements DebugProtocol.Event {
     }
 }
 
+/**
+ * The user selected another frame or thread while stopped (`up`, `down`, `frame N`, `thread N` typed
+ * at the gdb console), from gdb's `=thread-selected`. `frameId` is the same kind of handle `stackTrace`
+ * hands out, so a client can evaluate in that frame without mapping the level itself. Sent only while
+ * the target is stopped; clients should still treat it as advisory.
+ */
+export class CustomFrameSelectedEvent extends Event implements DebugProtocol.Event {
+    public readonly body: {
+        threadId: number;
+        level: number;
+        frameId: number;
+        func?: string;
+        file?: string;
+        line?: number;
+    };
+    constructor(body: CustomFrameSelectedEvent["body"]) {
+        super("custom-frame-selected");
+        this.body = body;
+    }
+}
+
 export const SocketTimout = 1000 * 60 * 5;
 export interface SWOConfigureBody {
     type: string;
@@ -109,13 +130,18 @@ export interface SWOCommonDecoderOpts {
 }
 
 export interface RTTCommonDecoderOpts {
-    type: string; // 'console', 'graph', ...
-    tcpPort: string; // [hostname:]port
+    type: string; // 'console', 'graph', 'pipe', ...
+    pvtTcpPort: string; // [hostname:]port
     port: number; // RTT Channel number
 
     // Following two used for 'Advanced' category
-    tcpPorts: string[];
+    pvtTcpPorts: string[];
     ports: number[];
+
+    /** Report byte rates for this decoder to the debug console. See `ThroughputMonitor`. */
+    stats?: boolean;
+    /** Seconds between rate reports. Default 5. */
+    statsInterval?: number;
 }
 
 export enum TextEncoding {
@@ -209,10 +235,152 @@ export interface SWOConfiguration {
     swoPath?: string;
 }
 
-export interface RttBuiltinConfig {
-    enabled?: boolean;
+/**
+ * Which implementation reads RTT out of the target.
+ *
+ * Two of these are ours and one is the gdb-server's, and the distinction that matters to most of
+ * the code is not which engine runs but **who serves the TCP ports the decoders connect to** --
+ * see `rttBuiltinServes`. `"auto"` deliberately never resolves to `"gdb-server"`: arriving from
+ * cortex-debug with no `engine` at all should land on our own engine, which is the one we measure
+ * and the one that needs no server-side setup.
+ *
+ * Never two engines at once. Each keeps its own idea of the ring buffer's read pointer, so a pair
+ * of them would consume each other's bytes and corrupt the channel.
+ */
+export type RttEngine = "auto" | "builtin-rust" | "builtin-typescript" | "gdb-server";
+
+/**
+ * Where a *builtin* engine serves the decoded channels.
+ *
+ * Meaningless for `"gdb-server"`, which serves on ports of its own choosing -- one telnet port for
+ * J-Link, one per channel for OpenOCD.
+ *
+ * `tcpPorts` is keyed by RTT channel rather than being a second array parallel to the decoder's
+ * `ports`, because the parallel-array version could be misaligned and the code that consumed it
+ * said so out loud: "Hopefully ports and tcpPorts are a matched set".
+ */
+export interface RTTServerConfig {
     hostName?: string;
+    /** Port for the lowest channel; any others are chosen free from there. */
     tcpPort?: number;
+    /** Exact port per channel. Wins over `tcpPort` for any channel it names. */
+    tcpPorts?: { [channel: number]: number };
+}
+
+/**
+ * True when *we* serve the RTT TCP ports for this configuration, false when the gdb-server does.
+ *
+ * Deliberately answerable from the configuration alone -- no probe, no Probe Agent, no host. That
+ * is what lets the debug adapter, the VS Code frontend and the CLI all reach the same answer
+ * without anything being passed between them, and it is the whole reason the `pvtRttConfig` swap
+ * could be deleted. The swap existed only to make the gdb-server's RTT setup skip itself, and cost
+ * us a J-Link channel-select string written into target memory when the CLI read the stub.
+ *
+ * Which *builtin* engine reads the target is a separate question, asked only inside the debug
+ * adapter, because only it knows whether a Probe Agent exists. Nothing out here needs the answer:
+ * both builtins serve the same ports and feed the same decoders.
+ */
+export function rttBuiltinServes(cfg: RTTConfiguration | undefined): boolean {
+    return !!cfg?.enabled && (cfg.engine ?? "auto") !== "gdb-server";
+}
+
+/** Servertypes whose gdb-server can serve RTT itself, i.e. the ones with a working `rttCommands()`. */
+export const RTT_SERVER_CAPABLE = ["openocd", "jlink"];
+
+/** The outcome of resolving `rttConfig.engine` against the rest of the configuration. */
+export interface RttEngineResolution {
+    /** Concrete, never `"auto"`. */
+    engine: Exclude<RttEngine, "auto">;
+    /** Why the answer differs from what was asked. Worth printing; not a failure on its own. */
+    why?: string;
+    /**
+     * What to write instead. Always set when `error` is -- and that is a requirement, not a habit.
+     *
+     * A refusal reaches the user as a notification from the config resolver and nothing else: the
+     * resolver returns `undefined`, so the debug adapter never starts and there is no Debug Console
+     * to explain anything in. The message is read once, out of context, so it has to carry its own
+     * remedy. Kept apart from `why` because the fallback path prints `why` alone -- there, telling
+     * someone what to write would be wrong, since it has already been done for them.
+     */
+    remedy?: string;
+    /** The ask was explicit and impossible. A static configuration error. */
+    error?: boolean;
+}
+
+/**
+ * Turn `rttConfig.engine` into a concrete engine, or say why it cannot be.
+ *
+ * **Everything this needs is in the configuration**, which is the point: it runs in the config
+ * resolver, before the debug adapter starts, so one place decides and the adapter only reports.
+ * That was not obvious -- the decision used to take a live `ProxyClient` -- but a session gets a
+ * Probe Agent for every servertype except `"external"`, and a client that fails to start throws the
+ * session rather than leaving a null behind. So "is there an Agent" is `servertype !== "external"`,
+ * and `debugFlags.rspMux` was always just a config field.
+ *
+ * Having two deciders is the specific failure this avoids. Two sites once tested the engine
+ * independently, drifted, and attached a second GDB connection to probe-rs -- which permits one and
+ * refused it.
+ *
+ * **Only `"auto"` substitutes.** Naming an engine is how a user asks *not* to be handed a different
+ * one, which is the reason the setting exists, so an explicit ask that cannot be met is an error.
+ * `"auto"` is the default, so nobody is refused for having no opinion.
+ *
+ * **Idempotent**, because the CLI resolves a configuration twice. Re-resolving a written-back value
+ * sees an explicit ask rather than `"auto"`, and that is safe only because nothing it tests changes
+ * between the passes: a value this function chose is a value it would accept.
+ */
+export function resolveRttEngine(cfg: RTTConfiguration | undefined, servertype: string, rspMux: boolean | undefined): RttEngineResolution | null {
+    if (!cfg?.enabled) {
+        return null;
+    }
+    const asked = cfg.engine ?? "auto";
+    if (asked === "gdb-server") {
+        if (!RTT_SERVER_CAPABLE.includes(servertype)) {
+            return {
+                engine: "gdb-server",
+                error: true,
+                why: `servertype "${servertype}" has no RTT of its own -- only ${RTT_SERVER_CAPABLE.map((v) => `"${v}"`).join(" and ")} can serve it`,
+                remedy: 'Remove "engine" to use our own RTT, which works with every supported gdb-server.',
+            };
+        }
+        return { engine: "gdb-server" };
+    }
+    if (asked === "builtin-typescript") {
+        return { engine: "builtin-typescript" };
+    }
+
+    // `"auto"` and `"builtin-rust"` want the Agent's engine and differ only in what happens when it
+    // cannot run: `"auto"` falls back, `"builtin-rust"` refuses. Both branches below serve both
+    // outcomes, which is why `remedy` is conditional -- a fallback has already done the thing, so
+    // prescribing it would be noise, and a field set where it must not be printed is an invitation
+    // to print it.
+    const explicit = asked === "builtin-rust";
+    if (servertype === "external") {
+        return {
+            engine: "builtin-typescript",
+            error: explicit,
+            why: 'servertype "external" does not start a Probe Agent, and Agent-side RTT needs one',
+            remedy: explicit ? 'Use "builtin-typescript", or remove "engine" to fall back automatically.' : undefined,
+        };
+    }
+    if (rspMux === false) {
+        // The engine reads target memory through the multiplexer, so without it there is nothing to
+        // run on. For `"auto"`, falling back beats losing RTT -- but it must be said out loud:
+        // `rspMux: false` is normally set to isolate a problem, and silently changing a second thing
+        // at the same time would make the result meaningless.
+        return {
+            engine: "builtin-typescript",
+            error: explicit,
+            why: '"debugFlags.rspMux" is false, and Agent-side RTT reads target memory through the multiplexer',
+            remedy: explicit ? 'Remove "debugFlags.rspMux": false, or use "builtin-typescript" instead.' : undefined,
+        };
+    }
+    return { engine: "builtin-rust" };
+}
+
+/** True when the gdb-server serves the RTT TCP ports. The exact complement of `rttBuiltinServes`. */
+export function rttServerServes(cfg: RTTConfiguration | undefined): boolean {
+    return !!cfg?.enabled && (cfg.engine ?? "auto") === "gdb-server";
 }
 
 export interface PreDecoder extends DecoderSpec {
@@ -220,15 +388,24 @@ export interface PreDecoder extends DecoderSpec {
 }
 export interface RTTConfiguration {
     enabled: boolean;
+    engine?: RttEngine;
+    /** Compatibility with launch configurations written before the engine selector. */
+    useBuiltinRTT?: boolean | { enabled?: boolean; hostName?: string; tcpPort?: number };
     address?: string;
     searchSize?: number;
     searchId?: string;
-    useBuiltinRTT?: RttBuiltinConfig;
+    /** Builtins only. See `RTTServerConfig`. */
+    serve?: RTTServerConfig;
     clearSearch?: boolean;
     polling_interval?: number;
     rtt_start_retry?: number;
     pre_decoder?: PreDecoder;
     decoders: RTTCommonDecoderOpts[];
+    /**
+     * Why `engine` differs from what was configured, written by `resolveRttEngine` for the debug
+     * adapter to print once. A diagnostic, never an input -- the resolver has already decided.
+     */
+    pvtEngineNote?: string;
 }
 
 export interface ElfSection {
@@ -269,6 +446,14 @@ export interface HWWatchpointInfo {
     limit?: number;
 }
 
+// Flags in `debugFlags` that the Probe Agent acts on rather than this extension. They are
+// carried to it on `initialize` and change nothing about what we print, so they must not
+// count towards `anyFlags` -- which means "show this extension's own debug output".
+// Without this, `rspMux: true` would silently switch on every GDB/MI trace in the Debug
+// Console, and the two Agent flags would behave differently from each other purely because
+// one of them happens to be a string.
+export const AGENT_DEBUG_FLAGS = ["rspTrace", "rspMux", "rspTier", "rttDrainBytes"] as const;
+
 export interface DebugFlags {
     gdbTraces?: boolean;
     vscodeRequests?: boolean;
@@ -279,6 +464,33 @@ export interface DebugFlags {
     disableGdbTimeouts?: boolean;
     pathResolution?: boolean;
     debugDisassembly?: boolean;
+    // Agent-side (see AGENT_DEBUG_FLAGS). rspTrace is "off" | "packets" | "all" and writes
+    // its own file beside the proxy log, not to the Debug Console; the path is logged when
+    // it opens. rspMux defaults to on; set it false to take the multiplexer out of the path
+    // for this session only. Both are per session because one Agent serves many.
+    //
+    // Which RTT engine to use is *not* here: it belongs to the feature it configures,
+    // `rttConfig.engine`.
+    rspTrace?: string;
+    rspMux?: boolean;
+    // What the Agent may assume this gdb-server can do: "full" | "haltedOnly" | "unsupported".
+    // Unset uses the measured default for the servertype. OpenOCD, ST-LINK, J-Link and probe-rs are
+    // all measured as "full"; pyOCD is "haltedOnly" because it queues a read until the next halt
+    // rather than refusing it. Setting this is how to find out where a server the matrix has not
+    // reached belongs -- see docs-internal/gdb-rsp.md section 7.
+    rspTier?: string;
+    // Bytes per RTT drain, overriding the measured per-server default in `caps::drain_cap_for_server`.
+    //
+    // A **measurement knob, not a setting**: the right value is a property of the gdb-server's reply
+    // buffer, which cannot be read off its advertised `PacketSize` -- that bounds what the server
+    // *accepts*, not what it can send, and ST-LINK advertises plenty while truncating a reply of
+    // exactly 1024 bytes. So the value has to be measured per server, and this is how a sweep is run
+    // before a new default is committed. It lives here rather than in `rttConfig` for that reason:
+    // nobody configuring a debug session should have to hold an opinion about it.
+    //
+    // Avoid 510, 1022 and 2046: a hex `m` reply is 2n + 4 bytes, so those land on 1024, 2048 and 4096
+    // exactly, and a server whose buffer is that size has no room left for its terminator.
+    rttDrainBytes?: number;
     anyFlags?: boolean;
 }
 
@@ -286,6 +498,41 @@ export enum SessionMode {
     Launch = "launch",
     Attach = "attach",
     Reset = "reset",
+}
+
+/**
+ * Determines whether file synchronization is needed based on the host configuration.
+ * hostConfig Regardless of syncFiles, does the configuration even require syncing?
+ * If type is local we don't sync files unless `pvtForceSync` is true to emulate a remote debug
+ * Plan is to always use the proxy server. But for the type is local, we only sync if `pvtForceSync` is true.
+ * So, avoid syncing if the host is local and `pvtForceSync` is not true. Every other case requires syncing.
+ *
+ * We are expecting the hostConfig to already have gone through resolveDebugConfiguration or a similar resolution step.
+ * @returns True if synchronization is needed, false otherwise.
+ */
+export function needsProxySync(hostConfig: HostConfig | any): boolean {
+    if (hostConfig === undefined || hostConfig === null || hostConfig === false) {
+        return false;
+    }
+    const isObject = typeof hostConfig === "object";
+    if (isObject && hostConfig.type === "local") {
+        // forceSync can only be true if the launch.json had an object for hostConfig.
+        return hostConfig.forceSync === true;
+    }
+    return true;
+}
+
+export function addSyncFileIfNeeded(config: ConfigurationArguments, local: string, remote?: string): void {
+    if (!needsProxySync(config.hostConfig)) {
+        return;
+    }
+    if (typeof config.hostConfig !== "object" || config.hostConfig === null) {
+        config.hostConfig = { type: "local", enabled: true };
+    }
+    if (!config.hostConfig.syncFiles) {
+        config.hostConfig.syncFiles = [];
+    }
+    config.hostConfig.syncFiles.push({ local, remote });
 }
 
 export interface HostConfig {
@@ -321,6 +568,7 @@ export interface HostConfig {
     pvtSshTunnelLocalPort?: number; // Local port of the SSH -L tunnel (ssh type only)
     pvtNetworkMode?: string; // Resolved runtime network mode hint (e.g. local, ssh, auto-wsl, auto-dev-container)
     pvtResolved?: boolean; // Whether the config has been resolved and is ready to be used by the DA
+    forceSync?: boolean; // Internal use only. Not for definitions.js/launch.json.
 }
 
 export class TcpPortDef {
@@ -328,7 +576,7 @@ export class TcpPortDef {
         public name: string,
         public localPort: number,
         public remotePort: number,
-    ) { }
+    ) {}
 }
 
 export interface SerialConfig {
@@ -336,8 +584,25 @@ export interface SerialConfig {
     ports: SerialParams[];
 }
 
+export type CliWatchOnStop = "tree" | "roots" | "changes" | "none";
+
+/** CLI behaviour for `!!watch` or `!!live-watch`; the same shape for both. */
+export interface CliWatchOptions {
+    /** What to print when the target stops. */
+    onStop?: CliWatchOnStop;
+    /**
+     * `!!watch` only: what to print when the user selects another frame or thread while stopped
+     * (`up`, `down`, `frame N`). No "changes": a different frame's values are not changes.
+     */
+    onFrameChange?: "tree" | "roots" | "none";
+    defaultDepth?: number;
+    defaultFormat?: "natural" | "hex";
+}
+
 export interface CliLaunchJasonOptions {
     logFile?: string;
+    watch?: CliWatchOptions;
+    liveWatch?: CliWatchOptions;
 }
 
 export type TcpPortDefMap = { [name: string]: TcpPortDef };
@@ -359,6 +624,7 @@ export interface ConfigurationArguments extends DebugProtocol.LaunchRequestArgum
     debuggerArgs: string[];
     routeGdbServerOutputToDebugConsole: boolean;
     overridePreEndSessionCommands: null | string[];
+    preConnectCommands: string[];
     preLaunchCommands: string[];
     postLaunchCommands: string[];
     overrideLaunchCommands: string[];
@@ -376,7 +642,6 @@ export interface ConfigurationArguments extends DebugProtocol.LaunchRequestArgum
     svdAddrGapThreshold: number;
     ctiOpenOCDConfig: CTIOpenOCDConfig;
     rttConfig: RTTConfiguration;
-    pvtRttConfig: RTTConfiguration;
     swoConfig: SWOConfiguration;
     serialConfig?: SerialConfig;
     liveWatch: LiveWatchConfig;
@@ -449,6 +714,7 @@ export interface ConfigurationArguments extends DebugProtocol.LaunchRequestArgum
     windows: any;
 
     pvtIsCli?: boolean; // Whether this configuration is being used in the CLI (as opposed to the DA); set by the CLI session driver
+    cliOptions?: CliLaunchJasonOptions; // launch.json `cliOptions`: read by the CLI, ignored by VS Code
     pvtCliOptions?: CliLaunchJasonOptions; // CLI-specific options; set by the CLI session driver
 }
 
@@ -461,9 +727,9 @@ export interface DisassemblyInstruction {
 }
 
 export enum CTIAction {
-    "init",
-    "pause",
-    "resume",
+    init,
+    pause,
+    resume,
 }
 
 export enum GDBInterruptMode {
@@ -521,84 +787,108 @@ export class RTTServerHelper {
     // For openocd, you cannot have have duplicate ports and neither can
     // a multiple clients connect to the same channel. Perhaps in the future
     // it wil
-    public allocateRTTPorts(cfg: RTTConfiguration, isBuiltin = false, startPort: number = DefaultPortBase.rtt): Promise<any> {
+    /**
+     * Resolve one TCP port per RTT channel any decoder looks at, into `rttLocalPortMap`.
+     *
+     * `isBuiltin` is the *caller's* intent -- "allocate the ports we will serve" from
+     * `RttTcpServer`, versus "allocate the ports the gdb-server will serve" from a server
+     * controller. Exactly one of those is right for a given configuration, so the other returns
+     * without doing anything.
+     *
+     * Multiple decoders may watch the same channel (a `console` and a `binary` on channel 0, say);
+     * they share its port, which is why the channel set is deduplicated before any port is sought.
+     */
+    public allocateRTTPorts(cfg: RTTConfiguration, isBuiltin = false, startPort: number = DefaultPortBase.rtt): Promise<void> {
         this.allocDone = true;
         if (!cfg || !cfg.enabled || !cfg.decoders || cfg.decoders.length === 0) {
             return Promise.resolve();
         }
-
-        if (!isBuiltin && cfg.useBuiltinRTT?.enabled) {
-            // This is for external rtt server usage but the config says to use built-in RTT
+        if (isBuiltin !== rttBuiltinServes(cfg)) {
+            // Asked to allocate for the side that is not serving this session.
             return Promise.resolve();
         }
 
-        // Remember that you can have duplicate decoder ports. ie, multiple decoders looking at the same port
-        // while mostly not allowed, it could be in the future. Handle it here but disallow on a case by case
-        // basis depending on the gdb-server type
-        const dummy = "??";
+        const channels: number[] = [];
         for (const dec of cfg.decoders) {
-            if (dec.ports && dec.ports.length > 0) {
-                dec.tcpPorts = [];
-                for (const p of dec.ports) {
-                    this.rttLocalPortMap[p] = dummy;
+            for (const ch of dec.ports && dec.ports.length > 0 ? dec.ports : [dec.port]) {
+                if (typeof ch === "number" && !channels.includes(ch)) {
+                    channels.push(ch);
                 }
-            } else {
-                this.rttLocalPortMap[dec.port] = dummy;
             }
         }
-        const count = Object.keys(this.rttLocalPortMap).length;
+        channels.sort((a, b) => a - b);
+
+        // `serve` describes ports *we* bind, so it means nothing on the gdb-server path -- J-Link
+        // picks its own telnet port and OpenOCD is told ports by `rttCommands()`.
+        const named: { [channel: number]: number } = (isBuiltin && cfg.serve?.tcpPorts) || {};
+        const needFree: number[] = [];
+        for (const ch of channels) {
+            if (typeof named[ch] === "number") {
+                this.rttLocalPortMap[ch] = named[ch].toString();
+            } else {
+                needFree.push(ch);
+            }
+        }
+
+        if (needFree.length === 0) {
+            this.assignPorts(cfg);
+            return Promise.resolve();
+        }
+
         // The RTT base already sits in its own band clear of the gdb-server ports (see
         // DefaultPortBase), so no nudge is needed. J-Link passes its own base, 19021, which is
         // the port its documentation tells users to expect for RTT telnet.
-
-        if (isBuiltin && typeof cfg.useBuiltinRTT?.tcpPort === "number") {
-            const specifiedPort = cfg.useBuiltinRTT.tcpPort;
-            if (count <= 1) {
-                // Use specified port
-                const specifiedPort = cfg.useBuiltinRTT.tcpPort;
-                const ports: number[] = [specifiedPort];
-                this.assignPorts(cfg, dummy, ports);
-                // Need more ports
-                return Promise.resolve();
-            } else {
-                // Check if we can use the specified port as a starting point since we need more than one port
-                startPort = specifiedPort;
-            }
+        //
+        // `serve.tcpPort` names where to *start looking*, not a port to insist on: a single channel
+        // lands exactly there whenever it is free, and a busy port yields the next one rather than
+        // an unbindable session. Insisting is what `serve.tcpPorts` is for.
+        if (isBuiltin && typeof cfg.serve?.tcpPort === "number") {
+            startPort = cfg.serve.tcpPort;
         }
 
-        return TcpPortScanner.findFreePorts(count, { start: startPort, consecutive: false, avoid: undefined }).then((ports) => {
-            this.assignPorts(cfg, dummy, ports);
+        return TcpPortScanner.findFreePorts(needFree.length, { start: startPort, consecutive: false, avoid: undefined }).then((ports) => {
+            needFree.forEach((ch, ix) => {
+                this.rttLocalPortMap[ch] = ports[ix].toString();
+            });
+            this.assignPorts(cfg);
         });
     }
 
-    private assignPorts(cfg: RTTConfiguration, dummy: string, ports: number[]) {
+    /**
+     * Copy the resolved ports from `rttLocalPortMap` onto the decoders that asked for them.
+     *
+     * Every channel in `rttLocalPortMap` has a real port by the time this runs. The version this
+     * replaced had two faults that the channel-keyed map removes rather than fixes: it handed
+     * `ports[0]` to *every* channel needing one, so two console decoders on different channels
+     * collided on one TCP port; and on the `ports[]` (advanced) path it used the channel number
+     * itself as the TCP port, so channel 0 became port 0.
+     */
+    private assignPorts(cfg: RTTConfiguration) {
         for (const dec of cfg.decoders) {
             if (dec.ports && dec.ports.length > 0) {
-                dec.tcpPorts = [];
-                for (const p of dec.ports) {
-                    let str = this.rttLocalPortMap[p];
-                    if (str === dummy) {
-                        str = p.toString();
-                        this.rttLocalPortMap[p] = str;
-                    }
-                    dec.tcpPorts.push(str);
-                }
+                dec.pvtTcpPorts = dec.ports.map((p) => this.rttLocalPortMap[p]);
             } else {
-                let str = this.rttLocalPortMap[dec.port];
-                if (str === dummy) {
-                    str = ports[0].toString();
-                    this.rttLocalPortMap[dec.port] = str;
-                }
-                dec.tcpPort = str;
+                dec.pvtTcpPort = this.rttLocalPortMap[dec.port];
             }
         }
     }
 
-    public emitConfigures(cfg: RTTConfiguration, obj: EventEmitter): boolean {
+    /**
+     * Announce each decoder's resolved port, so the host connects a source to it.
+     *
+     * Guarded by `isBuiltin` for the same reason as `allocateRTTPorts`, and more sharply: with the
+     * `pvtRttConfig` swap gone there is one `rttConfig` object and one set of decoder objects, so
+     * the side that is not serving would otherwise emit the ports the serving side had just written
+     * onto those same decoders -- two sources per channel, both reading the one socket.
+     */
+    public emitConfigures(cfg: RTTConfiguration, obj: EventEmitter, isBuiltin = false): boolean {
         let ret = false;
+        if (isBuiltin !== rttBuiltinServes(cfg)) {
+            return false;
+        }
         if (cfg.enabled) {
             for (const dec of cfg.decoders) {
-                if (dec.tcpPort || dec.tcpPorts) {
+                if (dec.pvtTcpPort || dec.pvtTcpPorts) {
                     obj.emit(
                         "event",
                         new RTTConfigureEvent({
@@ -611,6 +901,39 @@ export class RTTServerHelper {
             }
         }
         return ret;
+    }
+
+    /**
+     * Zero the RTT search id before anything starts polling for it. Optional; `[]` when a server has
+     * no way to write target memory before the program runs.
+     *
+     * Separate from `rttCommands()` because of *when* it has to happen, not what it does.
+     * `rttCommands()` is issued from `runSessionModeCommands()`, which fires on `configurationDone` --
+     * and the Agent's RTT engine is started by `postInitComplete()`, which is deliberately not
+     * awaited. So the engine is already searching by then. Observed: engine started at 19:33:46.410,
+     * control block "found" at .411, 78 `Invalid` descriptor errors following.
+     *
+     * The search id sits in `.data`, which the target's startup copies from flash to SRAM -- and SRAM
+     * survives a reset. So a launch finds the *previous* run's id at 0 ms, before this run has
+     * initialised anything, and reads a descriptor that is either garbage (an error) or stale and
+     * self-consistent (silently delivers whatever bytes are at those offsets as RTT output).
+     *
+     * This is why the clear cannot move into the Agent, tempting though it is: it is only safe while
+     * the target is halted *before* startup copies `.data` over it. Afterwards it destroys a valid
+     * block the firmware will never rewrite, and RTT is dead for the session. Only this side knows
+     * "we are launching and the image has just been loaded".
+     */
+    public static clearSearchCommands(args: ConfigurationArguments): string[] {
+        const cfg = args.rttConfig;
+        if (!cfg?.enabled || !cfg.clearSearch || args.request !== "launch" || args.pvtSessionMode === SessionMode.Reset) {
+            return [];
+        }
+        if (!cfg.address || !cfg.address.toLowerCase().startsWith("0x")) {
+            // We expect address and searchId to be valid and defined at this point.
+            throw new Error("RTT clear search requires address to be defined and address must start with 0x.");
+        }
+        // Write 16 bytes of zero to clear the RTT search id.
+        return [`-data-write-memory-bytes ${cfg.address} 00 10`];
     }
 }
 
@@ -874,17 +1197,25 @@ export class HrTimer {
     }
 
     public static toLocalISOString(date: Date): string {
-        const pad = (num: number, len: number = 2) => String(num).padStart(len, '0');
+        const pad = (num: number, len: number = 2) => String(num).padStart(len, "0");
         // const tzo = -date.getTimezoneOffset();
         // const dif = tzo >= 0 ? '+' : '-';
 
-        return date.getFullYear() +
-            '-' + pad(date.getMonth() + 1) +
-            '-' + pad(date.getDate()) +
-            'T' + pad(date.getHours()) +
-            ':' + pad(date.getMinutes()) +
-            ':' + pad(date.getSeconds()) +
-            '.' + pad(date.getMilliseconds(), 3);
+        return (
+            date.getFullYear() +
+            "-" +
+            pad(date.getMonth() + 1) +
+            "-" +
+            pad(date.getDate()) +
+            "T" +
+            pad(date.getHours()) +
+            ":" +
+            pad(date.getMinutes()) +
+            ":" +
+            pad(date.getSeconds()) +
+            "." +
+            pad(date.getMilliseconds(), 3)
+        );
         //    dif + pad(Math.floor(Math.abs(tzo) / 60)) +
         // ':' + pad(Math.abs(tzo) % 60);
     }
@@ -1305,7 +1636,7 @@ export function getHelperExecutable(extPath: string): string {
     // const extPath = this.session.args.extensionPath;
     const platform = process.platform;
     const arch = process.arch;
-    let helperName = "mdbg";
+    let helperName = "mcu-debug-agent";
     if (platform === "win32") {
         helperName += ".exe";
     }
@@ -1351,6 +1682,22 @@ export function getHelperExecutable(extPath: string): string {
 // Substitution:
 //   ${<prefix>VAR}   → vars[VAR] if defined, otherwise the original match is kept and errFn is called.
 //   \\${<prefix>VAR} → literal \ followed by the substituted value (the escape only covers the backslash).
+// resolveVarMap — expand references that appear inside the variable *values*.
+//
+// Why this is needed at all: `String.prototype.replace` never re-examines the text it inserts. So a
+// variable whose value is itself a template substitutes once and stops --
+// `builtins.executable = "${workspaceFolder}/target/app.elf"` turns `${executable}` into
+// `"${workspaceFolder}/target/app.elf"` and leaves that reference standing. Resolving the map
+// against itself first means one pass over the document is always enough, however deep the nesting.
+//
+// Running the whole substitution twice looks like it fixes this, and must not be used: the second
+// pass also re-processes the *escapes*, so `\\` collapses to `\`, a literal `\n` becomes a newline,
+// and `\${VAR}` -- written precisely to prevent substitution -- loses its backslash and is then
+// substituted. Nesting is a property of the values; escaping is a property of the document. Only the
+// former may be resolved more than once.
+//
+// References only: escapes are deliberately **not** processed here. Values are data, and on Windows
+// they are full of backslashes -- running escape rules over `C:\Users\me` would eat them.
 export function resolveVarMap(vars: { [key: string]: string }, prefix: string, errFn?: (msg: string) => void): { [key: string]: string } {
     const esc = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const varNamePat = prefix === "" ? "[^}:]+" : "[^}]+";
@@ -1420,19 +1767,59 @@ export function resolveVarMap(vars: { [key: string]: string }, prefix: string, e
     return resolved;
 }
 
-export function processVarSubstitution(str: string, vars: { [key: string]: string }, prefix: string, errFn?: (msg: string) => void): string {
+/**
+ * `fn` applied to every string in a JSON-like value (a launch configuration); objects and arrays are
+ * rebuilt, anything else is kept as is. Keys are left alone. This is how variables are substituted in
+ * a configuration: in its values, never in its JSON text, where escape rules collide with JSON's own.
+ */
+export function mapConfigStrings(value: any, fn: (str: string) => string): any {
+    if (typeof value === "string") {
+        return fn(value);
+    }
+    if (Array.isArray(value)) {
+        return value.map((v) => mapConfigStrings(v, fn));
+    }
+    if (value && typeof value === "object") {
+        return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, mapConfigStrings(v, fn)]));
+    }
+    return value;
+}
+
+/**
+ * Replace `${<prefix>NAME}` references in `str` with values from `vars`.
+ *
+ * `escapes` decides what a backslash means:
+ * - `"all"` (default) -- for free text: `\\` is one backslash, `\n` `\r` `\t` are control characters,
+ *   `\${...}` is a literal reference, and any other `\x` is just `x`.
+ * - `"none"` -- for a value that is already a decoded string, such as one from a parsed launch.json.
+ *   Every backslash is literal and every reference is substituted, as in VS Code: a regex `\d+` or a
+ *   Windows path `C:\Users\${VAR}` comes through intact. (A reference to an unknown name is left as is,
+ *   which is the only way to keep a literal `${...}` -- VS Code has no escape for it either.)
+ */
+export function processVarSubstitution(str: string, vars: { [key: string]: string }, prefix: string, errFn?: (msg: string) => void, escapes: "all" | "none" = "all"): string {
+    // Values first, document second. See `resolveVarMap` for why one pass over the document is then
+    // sufficient, and why running this whole function twice instead is not a substitute for it.
     vars = resolveVarMap(vars, prefix, errFn);
-    const esc = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const esc = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     // When prefix is empty, exclude ':' from variable names so that ${env:FOO} and ${config:BAR}
     // are not matched as bare variables named "env:FOO" / "config:BAR".
-    const varNamePat = prefix === '' ? '[^}:]+' : '[^}]+';
-    const re = new RegExp(`\\\\(\\\\|\\$\\{${esc}${varNamePat}\\}|[\\s\\S])|(\\$\\{${esc}(${varNamePat})\\})`, 'g');
+    const varNamePat = prefix === "" ? "[^}:]+" : "[^}]+";
+    const reference = `(\\$\\{${esc}(${varNamePat})\\})`;
+    const re = escapes === "all" ? new RegExp(`\\\\(\\\\|\\$\\{${esc}${varNamePat}\\}|[\\s\\S])|${reference}`, "g") : new RegExp(`((?!))?${reference}`, "g"); // that first group can never match: no escapes
     return str.replace(re, (match, escaped, _varRef, varName) => {
         if (escaped !== undefined) {
-            if (escaped === '\\') { return '\\'; }
-            if (escaped === 'n') { return '\n'; }
-            if (escaped === 'r') { return '\r'; }
-            if (escaped === 't') { return '\t'; }
+            if (escaped === "\\") {
+                return "\\";
+            }
+            if (escaped === "n") {
+                return "\n";
+            }
+            if (escaped === "r") {
+                return "\r";
+            }
+            if (escaped === "t") {
+                return "\t";
+            }
             return escaped; // \${<prefix>VAR} → ${<prefix>VAR}, \g → g, etc.
         }
         if (vars[varName] !== undefined) {
@@ -1441,19 +1828,6 @@ export function processVarSubstitution(str: string, vars: { [key: string]: strin
         errFn?.(`Variable "\${${prefix}${varName}}" not found"`);
         return match;
     });
-}
-
-export function escapeStringLiteral(str: string): string {
-    const escapeMap: { [key: string]: string } = {
-        '\n': '\\n',
-        '\r': '\\r',
-        '\t': '\\t',
-        '"': '\\"',
-        "'": "\\'",
-        '\\': '\\\\'
-    };
-
-    return str.replace(/[\n\r\t"'\\]/g, match => escapeMap[match]);
 }
 
 // Parses one line from an envFile.  Returns { key, value } or null for blank/comment lines.
@@ -1473,25 +1847,37 @@ export function escapeStringLiteral(str: string): string {
 // configuration for dynamic values.
 function parseEnvFileLine(raw: string): { key: string; value: string } | null {
     const line = raw.trim();
-    if (!line || line.startsWith('#')) { return null; }
+    if (!line || line.startsWith("#")) {
+        return null;
+    }
 
-    const ix = line.indexOf('=');
-    if (ix <= 0) { return null; }
+    const ix = line.indexOf("=");
+    if (ix <= 0) {
+        return null;
+    }
 
     const key = line.substring(0, ix).trim();
-    if (!key) { return null; }
+    if (!key) {
+        return null;
+    }
 
     let value = line.substring(ix + 1).trim();
 
     if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
         value = value.slice(1, -1).replace(/\\([\s\S])/g, (_, ch) => {
             switch (ch) {
-                case '\\': return '\\';
-                case '"': return '"';
-                case 'n': return '\n';
-                case 'r': return '\r';
-                case 't': return '\t';
-                default: return ch;
+                case "\\":
+                    return "\\";
+                case '"':
+                    return '"';
+                case "n":
+                    return "\n";
+                case "r":
+                    return "\r";
+                case "t":
+                    return "\t";
+                default:
+                    return ch;
             }
         });
     } else if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
@@ -1519,7 +1905,8 @@ export function processEnvForConfig(args: ConfigurationArguments, errFn?: (msg: 
     if (args.env) {
         for (const key in args.env) {
             if (Object.prototype.hasOwnProperty.call(args.env, key)) {
-                env[key] = processVarSubstitution(args.env[key], envMap, 'env:', errFn);
+                // A decoded string from launch.json: backslashes are literal (`C:\\tools`, not a tab).
+                env[key] = processVarSubstitution(args.env[key], envMap, "env:", errFn, "none");
             }
         }
     }
@@ -1529,9 +1916,8 @@ export function processEnvForConfig(args: ConfigurationArguments, errFn?: (msg: 
             for (const raw of contents.split(/\r?\n/)) {
                 const parsed = parseEnvFileLine(raw);
                 if (parsed) {
-                    // escapeStringLiteral makes the value safe for insertion into the
-                    // JSON string during the substitution pass in substituteEnvVarsInConfig.
-                    env[parsed.key] = escapeStringLiteral(parsed.value);
+                    // As parsed: substitution works on values, so nothing needs escaping for JSON text.
+                    env[parsed.key] = parsed.value;
                 }
             }
         } catch (e: any) {
@@ -1553,16 +1939,10 @@ export function substituteEnvVarsInConfig(args: any, errFn?: (msg: string) => vo
     processEnvForConfig(args, errFn); // resolves args.env (merging envFile entries) and clears args.envFile
 
     const env = args.env || {};
-    const jsonStr = JSON.stringify(args); // envFile is absent here, preventing it from being mangled by substitution
-    const substitutedStr = processVarSubstitution(jsonStr, env, 'env:', errFn);
-    let substitutedArgs: any;
-    try {
-        substitutedArgs = JSON.parse(substitutedStr);
-    } catch (e) {
-        // An env var value containing JSON-special characters (quotes, backslashes) can corrupt the JSON.
-        errFn?.(`Failed to parse config after environment variable substitution: ${e}`);
-        substitutedArgs = args; // fall back to the pre-substitution config
-    }
+    // In each string value, not in the config's JSON text (envFile is absent here, so it is not
+    // touched). The text version applied escape rules to JSON's own escapes: any backslash anywhere in
+    // the config -- a regex `\\d+`, a Windows path -- made the result unparsable, and the launch failed.
+    const substitutedArgs = mapConfigStrings(args, (str) => processVarSubstitution(str, env, "env:", errFn, "none"));
     if (savedEnvFile !== undefined) {
         substitutedArgs.envFile = savedEnvFile;
     }

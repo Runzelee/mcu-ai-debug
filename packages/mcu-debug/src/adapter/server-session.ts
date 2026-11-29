@@ -1,4 +1,5 @@
 import { EventEmitter } from "events";
+import { terminateProcessTree } from "../common/process-tree";
 import * as child_process from "child_process";
 import * as net from "net";
 import { JLinkServerController } from "./servers/jlink";
@@ -13,7 +14,7 @@ import { ExternalServerController } from "./servers/external";
 import { GDBDebugSession } from "./gdb-session";
 import { createPortName, GDBServerController, GenericCustomEvent, quoteShellCmdLine, TcpPortDef, TcpPortDefMap } from "./servers/common";
 import { GdbEventNames, Stderr } from "./gdb-mi/mi-types";
-import { DefaultPortBase, TcpPortScanner } from "@mcu-debug/shared";
+import { DefaultPortBase, TcpPortScanner, FilterLineDupsMultiple } from "@mcu-debug/shared";
 import { AnsiHelpers } from "../common/ansi-helpers";
 import { ProxyClient } from "./proxy-client";
 import { ProbeRsServerController } from "./servers/probe-rs";
@@ -31,6 +32,50 @@ const SERVER_TYPE_MAP: { [key: string]: any } = {
     external: ExternalServerController,
 };
 
+// The proxy connection belonging to the most recent session in this process, until that
+// session cleans it up.
+//
+// It exists because a debug adapter can outlive its debug session. In production each
+// session gets its own adapter process, so a session that fails to clean up is covered by
+// the process exiting -- the socket closes with it and the proxy reaps the gdb-server it
+// launched. **When the adapter runs in server mode, which is how it runs while being
+// debugged itself, one process serves session after session.** There the socket has no
+// reason to close, so an interrupted teardown leaves the proxy holding a live session, and
+// its gdb-server keeps the debug probe. The next launch then fails to claim the probe, with
+// the reason buried in the gdb-server output rather than anywhere obvious.
+//
+// Cleaning up at the *start* of the next session rather than the end of the last one is the
+// point: teardown is exactly when VS Code may stop waiting and kill us, and `finishSession`
+// reaches the proxy only after detaching GDB -- the step that is least reliable. Startup has
+// no such deadline, and by then the previous session's GDB is long gone, so there is nothing
+// left to sequence against.
+let liveProxyClient: ProxyClient | null = null;
+
+/**
+ * End a proxy session that a previous debug session left behind, before starting a new one.
+ *
+ * Waits for the graceful `endSession` rather than just dropping the socket, because the proxy
+ * kills and *reaps* the gdb-server before answering it -- so the acknowledgement is what
+ * proves the probe has been released. Dropping the socket and launching immediately would
+ * race the old gdb-server's death and hit the same probe conflict it is meant to avoid.
+ * `ProxyClient.stop()` destroys the socket regardless of how that goes.
+ */
+async function reapStaleProxyClient(session: GDBDebugSession): Promise<void> {
+    const stale = liveProxyClient;
+    if (!stale) {
+        return;
+    }
+    liveProxyClient = null;
+    // Unconditional, not behind a debug flag: if this fires, a previous session did not shut
+    // down properly, and that is worth saying out loud exactly once.
+    session.handleMsg(Stderr, "A previous debug session's proxy connection was never closed; ending it before starting this one.\n");
+    try {
+        await stale.stop();
+    } catch (e: any) {
+        session.handleMsg(Stderr, `Failed to end the previous proxy session: ${e?.message ?? e}\n`);
+    }
+}
+
 export class GDBServerSession extends EventEmitter {
     public serverController: GDBServerController;
     private process: child_process.ChildProcess | null = null;
@@ -39,8 +84,25 @@ export class GDBServerSession extends EventEmitter {
     public usingParentServer: boolean = false;
     private clientRequestedStop: boolean = false;
     private proxyClient: ProxyClient | null = null;
+
+    /**
+     * The session's proxy client, for the few things outside this class that need to talk to the
+     * Agent directly rather than through a stream.
+     *
+     * `null` exactly when `servertype` is `"external"`, which returns from `startServer()` before a
+     * client is made. Nothing else leaves a null behind: a client is created unconditionally for
+     * every other servertype, and one that fails to `start()` throws out of `startServer()` and
+     * fails the session. `matchRegex` has nothing to do with it -- every servertype has an
+     * `initMatch()`.
+     *
+     * That equivalence is what lets `resolveRttEngine` choose the RTT engine in the config resolver,
+     * from the configuration alone, long before this exists.
+     */
+    public get proxy(): ProxyClient | null {
+        return this.proxyClient;
+    }
     private serverResolve: (() => void) | null = null;
-    private resolved: boolean = false;  // Could be resolved or rejected, but we just want to know if it's resolved in any way to stop timers and avoid multiple resolve/reject calls
+    private resolved: boolean = false; // Could be resolved or rejected, but we just want to know if it's resolved in any way to stop timers and avoid multiple resolve/reject calls
 
     constructor(private session: GDBDebugSession) {
         super();
@@ -66,12 +128,20 @@ export class GDBServerSession extends EventEmitter {
     }
 
     public async startServer(): Promise<void> {
+        // Before anything else, and regardless of what this session needs: the stale
+        // connection belongs to the *previous* session, so a local or external session
+        // following a proxied one has to clean it up too.
+        await reapStaleProxyClient(this.session);
+
         if (this.session.args.servertype === "external") {
             return;
         }
 
-        if (this.session.args.hostConfig) {
+        if (true /*this.session.args.hostConfig*/) {
             this.proxyClient = new ProxyClient(this.session, this);
+            // Registered before `start()`, so a connection that fails half-way is still
+            // handed to the next session to clean up rather than being forgotten.
+            liveProxyClient = this.proxyClient;
             try {
                 await this.proxyClient.start();
             } catch (e: any) {
@@ -146,7 +216,7 @@ export class GDBServerSession extends EventEmitter {
                     cwd: serverCwd,
                     env: env,
                     stdio: "pipe",
-                    windowsHide: true
+                    windowsHide: true,
                 });
             }
 
@@ -197,21 +267,24 @@ export class GDBServerSession extends EventEmitter {
                     }
                 }, 5000);
 
-                timeout = setTimeout(() => {
-                    timeout = null;
-                    killTimers();
-                    if (this.process) {
-                        if (this.session.args.debugFlags.anyFlags) {
-                            this.session.handleMsg(Stderr, "Stopping gdb-server process...\n");
+                timeout = setTimeout(
+                    () => {
+                        timeout = null;
+                        killTimers();
+                        if (this.process) {
+                            if (this.session.args.debugFlags.anyFlags) {
+                                this.session.handleMsg(Stderr, "Stopping gdb-server process...\n");
+                            }
+                            terminateProcessTree(this.process);
+                            this.process = null;
                         }
-                        this.process.kill();
-                        this.process = null;
-                    }
-                    if (!this.resolved) {
-                        this.resolved = true;
-                        reject(new Error("Timeout waiting for gdb-server to start"));
-                    }
-                }, 5 * 60 * 1000);
+                        if (!this.resolved) {
+                            this.resolved = true;
+                            reject(new Error("Timeout waiting for gdb-server to start"));
+                        }
+                    },
+                    5 * 60 * 1000,
+                );
             }
 
             if (this.process) {
@@ -246,6 +319,7 @@ export class GDBServerSession extends EventEmitter {
                     this.emit("server-exited", code, signal);
                 }
                 this.process = null;
+                this.disposeFilters();
                 if (this.consoleSocket) {
                     this.consoleSocket.destroy();
                     this.consoleSocket = null;
@@ -290,15 +364,47 @@ export class GDBServerSession extends EventEmitter {
         return remaining;
     }
 
-    public writeToConsole(data: Buffer, isStdErr = false) {
-        if (!this.session.args.pvtIsCli) {
-            this.session.sendEvent(new GenericCustomEvent('ai-server-output', { message: data.toString(), isStdErr }));
-        }
-        if (this.session.args.routeGdbServerOutputToDebugConsole) {
-            this.session.handleMsg(isStdErr ? GdbEventNames.Stderr : GdbEventNames.Stdout, data.toString());
-        }
+    private static createLineFilter(flush: (line: string) => void) {
+        return new FilterLineDupsMultiple(flush, 500, 5_000);
+    }
+
+    private conSocketWrite(data: string) {
         if (this.consoleSocket && !this.consoleSocket.destroyed) {
             this.consoleSocket.write(data);
+        }
+    }
+
+    // console socket will go to a either the CLI stdout or a MCU Debug Panel in VSCode
+    private socketFilter = GDBServerSession.createLineFilter(this.conSocketWrite.bind(this));
+    // This goes to the Debug Console in VSCode
+    private stdOutFilter = GDBServerSession.createLineFilter((line: string) => {
+        this.session.handleMsg(GdbEventNames.Stdout, line);
+    });
+    // This goes to the Debug Console in VSCode
+    private stdErrFilter = GDBServerSession.createLineFilter((line: string) => {
+        this.session.handleMsg(GdbEventNames.Stderr, line);
+    });
+
+    // Flush pending partial lines and repeat counts. Safe to call more than once.
+    private disposeFilters() {
+        this.socketFilter.dispose();
+        this.stdOutFilter.dispose();
+        this.stdErrFilter.dispose();
+    }
+
+    public writeToConsole(data: Buffer, isStdErr = false) {
+        const str = data.toString();
+        if (!this.session.args.pvtIsCli) {
+            this.session.sendEvent(new GenericCustomEvent("ai-server-output", { message: str, isStdErr }));
+        }
+        this.socketFilter.addChunk(str);
+        if (this.session.args.routeGdbServerOutputToDebugConsole) {
+            // This is hopefully always disabled for CLI
+            if (isStdErr) {
+                this.stdErrFilter.addChunk(str);
+            } else {
+                this.stdOutFilter.addChunk(str);
+            }
         }
     }
 
@@ -309,17 +415,23 @@ export class GDBServerSession extends EventEmitter {
             if (this.session.args.debugFlags.anyFlags) {
                 this.session.handleMsg(Stderr, "Stopping gdb-server process...\n");
             }
-            this.process.kill();
+            // The whole tree: a gdb-server's own children (pyavrocd's simavr) outlived a plain kill.
+            terminateProcessTree(this.process);
             this.process = null;
         } else if (this.proxyClient) {
             try {
                 const tmp = this.proxyClient;
                 this.proxyClient = null;
+                if (liveProxyClient === tmp) {
+                    // Normal teardown: nothing left for the next session to reap.
+                    liveProxyClient = null;
+                }
                 await tmp.stop();
             } catch (e: any) {
                 this.session.handleMsg(Stderr, `Error stopping gdb-server via proxy: ${e.message}\n`);
             }
         }
+        this.disposeFilters();
         if (this.consoleSocket) {
             this.consoleSocket.destroy();
             this.consoleSocket = null;

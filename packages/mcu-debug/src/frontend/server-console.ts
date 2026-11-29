@@ -16,8 +16,7 @@ export class GDBServerConsoleInstance {
     public terminal: ManagedTabConsole | null = null;
     protected toBackend: net.Socket | null = null;
 
-    constructor() {
-    }
+    constructor() {}
 
     public static disposeAll() {
         const saved = GDBServerConsoleInstance.allConsoles;
@@ -31,6 +30,7 @@ export class GDBServerConsoleInstance {
     }
 
     public newBackendConnection(socket: net.Socket) {
+        socket.setEncoding("utf-8");
         this.createAndShowTerminal();
         this.toBackend = socket;
         if (!this.terminal) {

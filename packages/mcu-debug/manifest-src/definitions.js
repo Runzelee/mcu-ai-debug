@@ -1,6 +1,47 @@
 const { type } = require("node:os");
 const path = require("node:path");
 
+/** `cliOptions.watch` and `cliOptions.liveWatch`: the same shape, different defaults. */
+function cliWatchOptions(command, onStop, what, withFrameChange) {
+    const frameChange = {
+        onFrameChange: {
+            type: "string",
+            enum: ["tree", "roots", "none"],
+            enumDescriptions: ["Every watch with all its tracked values", "One line per watch", "Nothing; `!!watch list` shows the selected frame's values"],
+            default: "none",
+            description:
+                "What to print when you select another frame or thread while stopped (`up`, `down`, `frame N`). Watches are evaluated in the selected frame either way, until the next stop. There is no `changes`: another frame's values are not changes.",
+        },
+    };
+    return {
+        type: "object",
+        description: `CLI only (ignored by VS Code): how ${what} behave.`,
+        properties: {
+            onStop: {
+                type: "string",
+                enum: ["tree", "roots", "changes", "none"],
+                enumDescriptions: ["Every watch with all its tracked values", "One line per watch", "Only values that changed since the previous stop", "Nothing"],
+                default: onStop,
+                description: "What to print when the target stops. Watches added with --quiet are not printed at a stop.",
+            },
+            defaultDepth: {
+                type: "integer",
+                minimum: 0,
+                maximum: 8,
+                default: 1,
+                description: `How many levels of a struct, array or pointer \`${command} add\` expands when --depth is not given.`,
+            },
+            defaultFormat: {
+                type: "string",
+                enum: ["natural", "hex"],
+                default: "natural",
+                description: `Format for \`${command} add\` without --hex or ',x'. Hex applies to integers only; floats, enums and pointers are unchanged.`,
+            },
+            ...(withFrameChange ? frameChange : {}),
+        },
+    };
+}
+
 module.exports = {
     servertype: {
         type: "string",
@@ -18,29 +59,41 @@ module.exports = {
         type: "array",
         items: { type: "string" },
     },
+    preConnectCommands: {
+        default: [],
+        type: "array",
+        items: { type: "string" },
+        description:
+            "Additional GDB commands to be executed before GDB connects to the gdb-server. There is no " +
+            "connection to the target yet, so these cannot read or write target memory or registers and " +
+            "'monitor' commands are not available",
+    },
     preLaunchCommands: {
         default: [],
         type: "array",
         items: { type: "string" },
-        description: "Additional GDB Commands to be executed at the start of the main launch sequence (immediately after attaching to target).",
+        description: "Additional GDB commands to be executed at the start of the launch sequence, right after " + "GDB connects to the gdb-server, but before a reset or flash download.",
     },
     postLaunchCommands: {
         default: [],
         type: "array",
         items: { type: "string" },
-        description: "Additional GDB Commands to be executed after the main launch sequence has finished.",
+        description:
+            "Additional GDB commands to be executed after the launch sequence (flash download and reset) has " +
+            "finished. These must leave the target halted. Resuming and halting again is fine — running past a bootloader is a normal use — but everything after this point assumes a halted target, so finishing while the target runs will break the rest of the session.",
     },
     preAttachCommands: {
         default: [],
         type: "array",
         items: { type: "string" },
-        description: "Additional GDB Commands to be executed at the start of the main attach sequence (immediately after attaching to target).",
+        description: "Additional GDB commands to be executed at the start of the attach sequence, right after GDB connects to the gdb-server.",
     },
     postAttachCommands: {
         default: [],
         type: "array",
         items: { type: "string" },
-        description: "Additional GDB Commands to be executed after the main attach sequence has finished.",
+        description:
+            "Additional GDB commands to be executed after the attach sequence has finished. These must leave the target halted. Resuming and halting again is fine — running past a bootloader is a normal use — but everything after this point assumes a halted target, so finishing while the target runs will break the rest of the session.",
     },
     preResetCommands: {
         default: [],
@@ -52,7 +105,8 @@ module.exports = {
         default: [],
         type: "array",
         items: { type: "string" },
-        description: "Commands to be executed after a Reset operation, after the reset is sent to the target.",
+        description:
+            "Commands to be executed after a Reset operation, after the reset is sent to the target. These must leave the target halted. Resuming and halting again is fine — running past a bootloader is a normal use — but everything after this point assumes a halted target, so finishing while the target runs will break the rest of the session.",
     },
     postRestartCommands: {
         default: [],
@@ -65,13 +119,17 @@ module.exports = {
         default: null,
         type: "array",
         items: { type: "string" },
-        description: "Override the commands that are normally executed as part of flashing and launching the target.",
+        description:
+            "Override the commands that are normally executed as part of flashing and launching the target. Your " +
+            "replacement must leave the target halted, since everything after the launch sequence assumes that.",
     },
     overrideAttachCommands: {
         default: null,
         type: "array",
         items: { type: "string" },
-        description: "Override the commands that are normally executed as part of attaching to a running target.",
+        description:
+            "Override the commands that are normally executed as part of attaching to a running target. Your " +
+            "replacement must leave the target halted, since everything after the attach sequence assumes that.",
     },
     overrideRestartCommands: {
         default: null,
@@ -84,7 +142,9 @@ module.exports = {
         default: null,
         type: "array",
         items: { type: "string" },
-        description: "Override the commands that are normally executed as part of reset-ing the target.",
+        description:
+            "Override the commands that are normally executed as part of resetting the target. Your replacement must " +
+            "leave the target halted, since everything after the reset sequence assumes that.",
     },
     postStartSessionCommands: {
         default: [],
@@ -382,6 +442,36 @@ module.exports = {
             debugDisassembly: { type: "boolean", default: false, description: "Show debug output from disassembly operations" },
             pathResolution: { type: "boolean", default: false, description: "Show path resolution when reading symbols" },
             disableGdbTimeouts: { type: "boolean", default: false, description: "Disable GDB command timeouts. Helpful for debugging extension" },
+            rspTrace: {
+                type: "string",
+                enum: ["off", "packets", "all"],
+                default: "off",
+                description:
+                    "Trace every GDB Remote Serial Protocol packet on this session's gdb connection, including the ones the " +
+                    "Probe Agent injects itself -- which neither GDB's 'set debug remote' nor the gdb-server's own log can show. " +
+                    "'packets' omits +/- acks; 'all' includes them, which is what an ack-accounting problem needs. Written to its " +
+                    "own file beside the proxy log (one per gdb connection), never to the Debug Console; the full path is logged " +
+                    "when the file is opened. Per session: the Agent is shared, so this cannot be a command-line option on it.",
+            },
+            rspMux: {
+                type: "boolean",
+                default: true,
+                description:
+                    "Let the Probe Agent multiplex this session's gdb connection, which is what lets it read target memory " +
+                    "alongside GDB. Set false to fall back to plain byte-for-byte forwarding for this session only -- the way " +
+                    "to tell whether a problem is the multiplexer's, without restarting the Agent or affecting other sessions.",
+            },
+            rspTier: {
+                type: "string",
+                enum: ["auto", "full", "haltedOnly", "unsupported"],
+                default: "auto",
+                description:
+                    "What the Probe Agent may assume this gdb-server can do while the target is running. 'auto' uses what has " +
+                    "been measured for this servertype -- so far only OpenOCD, which answers memory reads on the same " +
+                    "connection GDB is running on. On every other server the Agent's own features (Agent-side RTT included) " +
+                    "wait until the target halts, which for RTT means no data while it runs. Set 'full' to find out whether " +
+                    "that caution is necessary on your server; 'unsupported' turns Agent-side features off for this session.",
+            },
         },
     },
     svdFile: {
@@ -410,6 +500,8 @@ module.exports = {
                     "the CLI will use this path before it can perform substitutions, so the path is taken as-is. Absolute or relative " +
                     "to $cwd pf the CLI program.",
             },
+            watch: cliWatchOptions("!!watch", "changes", "`!!watch` watches (evaluated at every stop, through the main GDB; locals work)", true),
+            liveWatch: cliWatchOptions("!!live-watch", "roots", "`!!live-watch` watches (sampled while running, through the live GDB; globals only)"),
         },
     },
     hostConfig: {
@@ -632,32 +724,57 @@ module.exports = {
         description: "SEGGER's Real Time Trace (RTT) and supported by JLink, OpenOCD and perhaps others in the future",
         default: {
             enabled: true,
+            engine: "auto",
             address: "auto",
-            useBuiltinRTT: { enabled: true },
-            decoders: [{ label: "", port: 0, type: "console" }],
+            decoders: [{ label: "RTT Log", port: 0, type: "console" }],
         },
         properties: {
             enabled: { type: "boolean", description: "Enable/Disable RTT", default: false },
             address: { type: "string", description: "Address to start searching for the RTT control block.", default: "auto" },
             searchSize: { type: "number", description: "Number of bytes to search for the RTT control block.", multipleOf: 1, minimum: 16, default: 16 },
             searchId: { type: "string", description: "A string to search for to find the RTT control block.", default: "SEGGER RTT" },
-            useBuiltinRTT: {
-                type: ["boolean", "object"],
+            engine: {
+                type: "string",
+                enum: ["auto", "builtin-rust", "builtin-typescript", "gdb-server"],
+                enumDescriptions: [
+                    "Our own engine, running inside the Probe Agent. Falls back to the debug adapter's engine when this session has no Agent, or when the RSP multiplexer is off. Recommended, and the default.",
+                    "RTT inside the Probe Agent, on the multiplexed gdb connection. The fastest option: it takes GDB and the MI text layer out of every memory read, which is where RTT throughput goes. Requires a Probe Agent and the multiplexer; the session reports an error and disables RTT if either is missing.",
+                    "The debug adapter's own engine, polling target memory through GDB. Slower, but the only option for an external gdb-server, and the fallback when the multiplexer is off.",
+                    "The gdb-server's own RTT support. Available for 'openocd' and 'jlink' only, and needs server-side setup; may be faster than 'builtin-typescript' but harder to get working.",
+                ],
+                default: "auto",
                 description:
-                    "Use the built-in RTT support (recommended) especially with servers no native RTT support. If false, use gdb-server's RTT support, which may have better performance, but harder to setup.",
+                    "Which implementation reads RTT out of the target. Never two at once: each keeps its own idea of " +
+                    "the ring buffer's read pointer, so a pair of them would consume each other's bytes and corrupt " +
+                    "the channel. Same ports, same decoders and same terminals whichever one runs. 'auto' never " +
+                    "selects 'gdb-server'.",
+            },
+            serve: {
+                type: "object",
+                description: "Where the built-in RTT server listens. Ignored when 'engine' is 'gdb-server', which serves on " + "ports of its own choosing.",
                 properties: {
-                    enabled: { type: "boolean", description: "Enable/Disable built-in RTT support", default: true },
-                    hostName: { type: "string", description: "Host name to use for built-in RTT server.", default: "127.0.0.1" },
+                    hostName: { type: "string", description: "Host name or address to bind the built-in RTT server to.", default: "127.0.0.1" },
                     tcpPort: {
                         type: ["number", "null"],
-                        description: "Optional fixed port number to use for built-in RTT server. If not set, a free port is chosen automatically.",
+                        description:
+                            "Where to start looking for a free port. The lowest RTT channel lands here when the port " +
+                            "is free, and the remaining channels follow. A busy port yields the next free one rather " +
+                            "than failing the session -- use 'tcpPorts' to insist on an exact port.",
                         default: null,
                         minimum: 1024,
                         maximum: 65535,
                         multipleOf: 1,
                     },
+                    tcpPorts: {
+                        type: "object",
+                        description:
+                            'Exact TCP port per RTT channel, keyed by channel number -- for example { "0": 19021, "1": 19022 }. ' +
+                            "Wins over 'tcpPort' for any channel it names. Channels not named here are allocated normally.",
+                        additionalProperties: { type: "number", minimum: 1024, maximum: 65535, multipleOf: 1 },
+                        default: {},
+                    },
                 },
-                default: { enabled: true },
+                default: { hostName: "127.0.0.1" },
             },
             pre_decoder: {
                 type: "object",
@@ -683,7 +800,9 @@ module.exports = {
             polling_interval: {
                 type: ["number", "null"],
                 description:
-                    "Only for openocd & builtin RTT handlers. Number of milliseconds (> 0) to wait for check for data on out channels. Setting it lower than 50 may cause issues depending on your probe.",
+                    "Only for openocd & builtin RTT handlers. Number of milliseconds (> 0) to wait for check for data on out channels. Setting to < 10ms, can cause excessing bus-traffic." +
+                    "For built-in typescript RTT handler, this can cause the debugger unresponsive. For rust/gdb-servers, it will generate lots of reads on the MCU, potentially impacting MCU performance." +
+                    "default is 100ms for built-in RTT TypeScript handler, 50ms for built-in Rust handler. Gdb-servers may have different defaults. Feel free to experiment with this value.",
                 default: null,
                 minimum: 1,
             },
@@ -712,6 +831,39 @@ module.exports = {
                                 iencoding: { type: "string", description: "How keyboard input is encoded.", default: "utf8", enum: ["ascii", "utf8", "ucs2", "utf16le"] },
                                 scale: { default: 1, description: "Binary only: This setting will scale the raw value.", type: "number" },
                                 inputmode: { type: "string", description: "Experimental: 'disabled' means no stdin.", default: "cooked", enum: ["cooked", "raw", "rawecho", "disabled"] },
+                                stats: {
+                                    type: "boolean",
+                                    description:
+                                        'Report the byte rate of this channel to the debug console. Measured where the data arrives, so it reflects anything upstream that could not keep up -- including the terminal itself. Compare against a \'pipe\' decoder with "output": "none" to see what the terminal costs.',
+                                    default: false,
+                                },
+                                statsInterval: { type: "number", description: "Seconds between rate reports.", default: 5, minimum: 1 },
+                            },
+                            required: ["port"],
+                            type: "object",
+                        },
+                        {
+                            properties: {
+                                type: { enum: ["pipe"], type: "string", description: "Send this channel's bytes to an external program's stdin and show what it writes to stdout." },
+                                port: { description: "RTT Channel Number (0 to 15)", default: 0, maximum: 15, minimum: 0, multipleOf: 1, type: "number" },
+                                label: { description: "A label for the output window.", type: "string" },
+                                program: {
+                                    type: "string",
+                                    description:
+                                        "Program to pipe this channel through, e.g. 'defmt-print'. Its stdin receives the raw RTT bytes and its stdout is displayed. If omitted, the bytes are counted and discarded -- which with \"stats\": true measures the channel's throughput with nothing else in the path.",
+                                },
+                                args: { type: "array", description: "Arguments for the program.", items: { type: "string" }, default: ["-e", "${executable}"] },
+                                cwd: { type: "string", description: "Working directory for the program.", default: "${workspaceFolder}" },
+                                env: { type: "object", description: "Additional environment variables for the program.", additionalProperties: { type: "string" }, default: {} },
+                                output: {
+                                    type: "string",
+                                    enum: ["terminal", "none"],
+                                    default: "terminal",
+                                    description:
+                                        "Where the program's output goes. 'terminal' opens a normal RTT terminal for it. 'none' discards it, which is how you measure throughput without a terminal in the data path.",
+                                },
+                                stats: { type: "boolean", description: "Report the byte rate of this channel to the debug console.", default: true },
+                                statsInterval: { type: "number", description: "Seconds between rate reports.", default: 5, minimum: 1 },
                             },
                             required: ["port"],
                             type: "object",

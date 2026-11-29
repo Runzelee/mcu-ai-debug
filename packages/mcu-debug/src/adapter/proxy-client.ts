@@ -1,21 +1,25 @@
 import * as net from "net";
 import * as fs from "fs";
 import * as path from "path";
+import * as os from "os";
 import { GDBDebugSession } from "./gdb-session";
 import { GDBServerSession } from "./server-session";
-import { canonicalizePath, ConfigurationArguments, TcpPortDef, TcpPortDefMap, processEnvForConfig } from "./servers/common";
+import { canonicalizePath, ConfigurationArguments, TcpPortDef, TcpPortDefMap, processEnvForConfig, HostConfig, needsProxySync, createPortName } from "./servers/common";
 import { Stderr, Stdout } from "./gdb-mi/mi-types";
 import { DefaultPortBase } from "@mcu-debug/shared";
 import { ControlMessage } from "@mcu-debug/shared/proxy-protocol/ControlMessage";
 import { PROXY_KEEPALIVE_MS } from "../common/utils";
 import { PortReserved } from "@mcu-debug/shared/proxy-protocol/PortReserved";
+import { RttStartConfig } from "@mcu-debug/shared/proxy-protocol/RttStartConfig";
+import { RttChannelStream } from "@mcu-debug/shared/proxy-protocol/RttChannelStream";
 import { PortSet } from "@mcu-debug/shared/proxy-protocol/PortSet";
 import { PortAllocatorSpec } from "@mcu-debug/shared/proxy-protocol/PortAllocatorSpec";
 import { EventEmitter } from "stream";
 import * as crypto from "crypto";
 import { glob, GlobOptions } from "glob";
 import { isUnsafeRelativeSyncPath, resolveSyncRelativePathForFile } from "./sync-files-utils";
-import { pkgJsonVersion } from "../commit-hash";
+import { gitCommitHash, pkgJsonVersion } from "../commit-hash";
+import { agentIdentityLine } from "./session-identity";
 
 type StreamStatus = "starting" | "connected" | "ready" | "timedOut" | "closed";
 
@@ -27,8 +31,15 @@ export class PortReservedInfo {
         public stream_id: number,
         public stream_id_str: string,
         public status: StreamStatus = "starting",
-    ) { }
+    ) {}
 }
+
+// How long to wait for the proxy to acknowledge `endSession`, instead of the 20-second
+// general request timeout. The wait is worth making at all -- the proxy kills *and reaps*
+// the gdb-server before it answers, so the response is proof the probe has been released --
+// but 20 seconds is the wrong order of magnitude for a local socket, and it is spent at the
+// exact moment VS Code is deciding whether to kill us for taking too long to disconnect.
+const END_SESSION_TIMEOUT_MS = 2000;
 
 export class ProxyClient extends EventEmitter {
     private endingSession: boolean = false;
@@ -40,6 +51,7 @@ export class ProxyClient extends EventEmitter {
     private clientStreams: Map<number, RemoteServer> = new Map();
     private heartbeatTimer: NodeJS.Timeout | null = null;
     private cwd: string = process.cwd();
+    private securityFile: string | null = null;
     constructor(
         public session: GDBDebugSession,
         public serverSession: GDBServerSession,
@@ -104,9 +116,40 @@ export class ProxyClient extends EventEmitter {
                     version: pkgJsonVersion,
                     workspace_uid: cdir,
                     session_uid: sdir,
+                    // Mapped across rather than forwarding debugFlags wholesale: the Agent acts on
+                    // these two and nothing else in that object. This is where a session's switches
+                    // have to arrive -- the Agent is shared, so its command line cannot speak for
+                    // one session without speaking for all of them.
+                    debug_flags: {
+                        rsp_trace: this.args.debugFlags?.rspTrace ?? null,
+                        rsp_mux: this.args.debugFlags?.rspMux ?? null,
+                        rsp_tier: this.args.debugFlags?.rspTier ?? null,
+                    },
+                    // The Agent is handed a path to an executable, not a kind, so it cannot work
+                    // this out for itself -- and what its own features may do while the target runs
+                    // depends on the kind (gdb-rsp.md §7).
+                    server_type: this.args.servertype ?? null,
                 },
             };
-            await this.sendControlCommand(cmd);
+            const reply = await this.sendControlCommand(cmd);
+            // Said out loud, not merely logged: this is the identity of the process on the other end
+            // of the connection this session will use, which is stronger evidence than the discovery
+            // anchor -- that describes whichever daemon last wrote the file. A matching version with
+            // a differing build is the signature of a singleton that never exited to pick up a
+            // rebuild, and no version check can see it.
+            const agent = (reply as { initialize?: { version?: string; build?: string; pid?: number } } | undefined)?.initialize;
+            if (agent?.version) {
+                this.session.handleMsg(
+                    Stdout,
+                    agentIdentityLine({
+                        version: agent.version,
+                        build: agent.build ?? "",
+                        pid: agent.pid ?? 0,
+                        ourVersion: pkgJsonVersion,
+                        ourBuild: gitCommitHash,
+                    }) + "\n",
+                );
+            }
             this.logDebug(`Proxy session initialized`);
             this.cwd = cwd;
             return true;
@@ -147,7 +190,12 @@ export class ProxyClient extends EventEmitter {
      */
     private async syncFiles() {
         const cwd = this.cwd;
-        const syncFiles = (typeof this.session.args.hostConfig === "object" && this.session.args.hostConfig?.syncFiles) || [];
+        const isHostConfigObject = typeof this.session.args.hostConfig === "object" && this.session.args.hostConfig !== null;
+        const hostConfig = isHostConfigObject ? (this.session.args.hostConfig as HostConfig) : null;
+        if (!needsProxySync(hostConfig)) {
+            return;
+        }
+        const syncFiles = (hostConfig && hostConfig?.syncFiles) || [];
         let counter = 0;
         const maxFiles = 20; // Limit the number of files to sync to prevent abuse and performance issues
         let hitMaxFiles = false;
@@ -347,8 +395,10 @@ export class ProxyClient extends EventEmitter {
                 method: "endSession",
             };
             try {
-                await this.sendControlCommand(cmd);
+                await this.sendControlCommand(cmd, END_SESSION_TIMEOUT_MS);
             } catch (err) {
+                // Not fatal: the socket teardown below is what actually matters, and the
+                // proxy reaps the gdb-server on losing the connection as well as on request.
                 this.logError(`Failed to end proxy session: ${err}`);
             }
             // Half-close our write side, then wait for the Rust proxy to close the
@@ -413,6 +463,26 @@ export class ProxyClient extends EventEmitter {
 
     private streamStrToPortInfo: Map<string, PortReservedInfo> = new Map();
     private streamIdToPortInfo: Map<number, PortReservedInfo> = new Map();
+    /**
+     * Streams the **Agent itself** produces, rather than ones that carry a gdb-server connection.
+     *
+     * RTT is the first: its channels have no server port and no socket on either side, so there is
+     * nothing for a `RemoteServer` to manage -- the bytes go straight to whoever registered here.
+     * Consulted before `clientStreams` for the same reason the Agent consults `rtt_streams` before
+     * `streams`. PC sampling and a trace drain will want the same hook.
+     */
+    private rawStreams: Map<number, (data: Buffer) => void> = new Map();
+    /**
+     * Raw streams we have closed ourselves, so their last few frames are expected rather than a
+     * fault.
+     *
+     * Closing one is a request to the Agent, and the Agent is several frames ahead of the answer:
+     * whatever it had already written to the funnel is in flight and arrives after we have stopped
+     * listening. Logging that as "data for unknown stream_id" was accurate and useless -- it fired
+     * on every ordinary session teardown. Remembering the id turns a suspicious message into a
+     * silent, explainable one. Never cleaned: ids are per session and a handful at most.
+     */
+    private closedRawStreams: Set<number> = new Set();
     // clientPorts is a map of a port id string to an actual port on the local machine. The proxy will map these
     // to the ports on the remote machine and handle the forwarding
     private clientPorts: TcpPortDefMap = {};
@@ -488,16 +558,38 @@ export class ProxyClient extends EventEmitter {
         // Opt-in reconnect was considered and deferred, with the conditions it would have to
         // meet: docs-internal/Proxy-Connection-Loss.md.
         await this.syncFiles();
+        const isLocal = typeof this.args.hostConfig === "object" && this.args.hostConfig?.type === "local";
+        if (isLocal) {
+            const rand = Math.random().toString(36).substring(2, 15);
+            const fName = path.join(os.tmpdir(), `mcu-debug-${rand}`).replace(/\\/g, "/");
+            fs.writeFileSync(fName, "");
+            this.securityFile = fName;
+        }
+
+        const params = {
+            server_path: executable,
+            server_args: args,
+            server_env: processEnvForConfig(this.session.args),
+            server_cwd: isLocal ? this.args.cwd : null,
+            security_file: isLocal ? this.securityFile : null,
+        };
         const cmd: ControlMessage = {
             seq: this.nextSeq++,
             method: "startGdbServer",
-            params: {
-                server_path: executable,
-                server_args: args,
-                server_env: processEnvForConfig(this.session.args),
-            },
+            params: params,
         };
         return this.sendControlCommand(cmd);
+    }
+
+    private cleanupSecurityFile() {
+        if (this.securityFile) {
+            try {
+                fs.unlinkSync(this.securityFile);
+            } catch {
+                // Ignore errors
+            }
+            this.securityFile = null;
+        }
     }
 
     private msgBuffer: Buffer = Buffer.alloc(0);
@@ -538,9 +630,15 @@ export class ProxyClient extends EventEmitter {
                     this.serverSession.writeToConsole(payload);
                     return;
                 }
+                const raw = this.rawStreams.get(stream_id);
                 let stream = this.clientStreams.get(stream_id);
-                if (stream) {
+                if (raw) {
+                    raw(payload);
+                } else if (stream) {
                     stream.dataFromServer(payload, stream_id);
+                } else if (this.closedRawStreams.has(stream_id)) {
+                    // In flight when we stopped listening. Expected, so not an error.
+                    this.logDebug(`Dropped ${payload.length} late bytes for closed stream ${stream_id}`);
                 } else {
                     this.logError(`Received data for unknown stream_id ${stream_id}`);
                 }
@@ -551,20 +649,33 @@ export class ProxyClient extends EventEmitter {
                 switch (msg.event) {
                     case "gdbServerLaunched":
                         this.handleGdbServerLaunched(msg.params.pid, msg.params.port);
+                        this.cleanupSecurityFile();
                         break;
                     case "gdbServerExited":
                         this.handleGdbServerExited(msg.params.pid, msg.params.exit_code);
+                        this.cleanupSecurityFile();
                         break;
                     case "streamReady":
-                        this.handleStreamReady(msg.params.stream_id, msg.params.port, false);
-                        break;
-                    case "streamStarted":
-                        // This is just informational, we will actually start the stream when gdb connects to it or right away for non-gdb streams
-                        this.logDebug(`Stream ${msg.params.stream_id} is ready on remote port ${msg.params.port}`);
-                        this.handleStreamReady(msg.params.stream_id, msg.params.port, true);
+                        this.handleStreamReady(msg.params.stream_id, msg.params.port);
                         break;
                     case "streamClosed":
                         this.handleStreamClosed(msg.params.stream_id);
+                        this.cleanupSecurityFile();
+                        break;
+                    case "rttReady":
+                        // The `startRtt` response only meant a search had begun -- how long it takes
+                        // belongs to the firmware, which may not initialise RTT until well after the
+                        // session starts. This is the moment data begins to flow.
+                        this.emit("rttReady", msg.params);
+                        break;
+                    case "rttStats":
+                        // Forwarded rather than logged here: only the RTT bridge knows which session
+                        // console these belong to, and unlike the Agent's stderr these must reach the
+                        // user without a debug flag being on -- measuring throughput is the feature.
+                        this.emit("rttStats", msg.params);
+                        break;
+                    case "rttStopped":
+                        this.emit("rttStopped", msg.params);
                         break;
                     default:
                         this.logError(`Received unknown proxy event: ${msg.event}`);
@@ -595,7 +706,7 @@ export class ProxyClient extends EventEmitter {
     private handleGdbServerExited(pid: any, exit_code: any) {
         // Let any streams drain before we emit the serverExited event, so that the streams can be closed gracefully
         setTimeout(() => {
-            this.emit("serverExited", { pid, exit_code });
+            this.emit("serverExited", exit_code);
         }, 100);
     }
 
@@ -621,7 +732,12 @@ export class ProxyClient extends EventEmitter {
         }
     }
 
-    private async handleStreamReady(stream_id: any, port: any, isStarted: boolean) {
+    // Called once per stream, from "streamReady" -- the proxy's only readiness event. A
+    // second call for the same stream would build a second RemoteServer, overwrite the
+    // first in clientStreams and then bind a second listener to a local port already in
+    // use; net.Server has no error handler here, so that EADDRINUSE would be thrown
+    // rather than reported.
+    private async handleStreamReady(stream_id: any, port: any) {
         const portReserved = this.streamIdToPortInfo.get(stream_id);
         if (!portReserved) {
             this.logError(`Received streamReady event for unknown stream_id ${stream_id}`);
@@ -634,11 +750,16 @@ export class ProxyClient extends EventEmitter {
         }
         const stream_name = portReserved.stream_id_str;
         try {
-            portReserved.status = isStarted ? "connected" : "ready";
+            portReserved.status = "ready";
             const remoteStream = new RemoteServer(this, portDef, portReserved);
-            await remoteStream.initialize();
+            // Registered *before* awaiting the bind. `initialize()` now resolves only once the
+            // listener is up, and binding emits "streamStarted" -- which unblocks the launch sequence
+            // and can lead to startStream() looking this stream_id up. Registering first keeps that
+            // lookup valid; it used to be in order only because initialize() returned early.
             this.clientStreams.set(stream_id, remoteStream);
+            await remoteStream.initialize();
         } catch (err) {
+            this.clientStreams.delete(stream_id);
             this.logError(`Failed to create remote stream for stream_id ${stream_id}, stream_name ${stream_name}: ${err}`);
         }
     }
@@ -693,12 +814,145 @@ export class ProxyClient extends EventEmitter {
         }
     }
 
+    /**
+     * The Agent told us a stream's connection to the gdb-server has gone.
+     *
+     * Only that one consumer is closed. It used to call `RemoteServer.close()`, which destroys every
+     * socket on the listener and unbinds the local port -- so a duplicate going away (the live-watch
+     * GDB stopping) tore down the primary GDB with it. The listener belongs to the original stream,
+     * not to whichever id happens to be closing.
+     */
     private handleStreamClosed(stream_id: any) {
-        const stream = this.clientStreams.get(stream_id);
-        if (stream) {
-            this.logDebug(`Closing stream ${stream_id}`);
-            stream.close();
-            this.clientStreams.delete(stream_id);
+        const server = this.clientStreams.get(stream_id);
+        if (!server) {
+            return;
+        }
+        this.logDebug(`Closing stream ${stream_id}`);
+        this.clientStreams.delete(stream_id);
+        if (stream_id === server.pInfo.stream_id) {
+            // The original: its port reservation is the listener's, so the listener goes too --
+            // and with it every duplicate on that listener. The Agent knows about *this* id
+            // because it just told us; the duplicates are news to it, so they have to be
+            // reported or their connections to the gdb-server leak.
+            server.close(true);
+        } else {
+            // A duplicate: close just its consumer and leave the listener serving the others.
+            server.closeStream(stream_id);
+            this.streamIdToPortInfo.delete(stream_id);
+        }
+    }
+
+    /** Receive the bytes of an Agent-produced stream. See `rawStreams`. */
+    public registerRawStream(stream_id: number, onData: (data: Buffer) => void): void {
+        this.rawStreams.set(stream_id, onData);
+    }
+
+    public unregisterRawStream(stream_id: number): void {
+        this.rawStreams.delete(stream_id);
+        this.closedRawStreams.add(stream_id);
+    }
+
+    /** Send bytes back on an Agent-produced stream -- RTT terminal input, for instance. */
+    public sendRawStream(stream_id: number, data: Buffer): void {
+        this.sendCommandBytes(stream_id, data);
+    }
+
+    /**
+     * The stream id of this session's controller gdb connection.
+     *
+     * Needed by `startRtt`, which names it rather than an RTT stream: it is whose multiplexer the
+     * Agent's RTT engine reads target memory through. Found by name, because that is what the Agent
+     * classifies streams by.
+     *
+     * **It is `targetProcessor`'s port, not core 0's.** This used to look for `"gdbPort"`
+     * unconditionally, with a comment asserting core 0 "is the only core RTT applies to" -- true for
+     * a single-core target and wrong for every other one. On a 2-core PSoC6 with
+     * `targetProcessor: 1`, GDB connects to `gdbPort1` and that is the stream the mux owns; `gdbPort`
+     * is allocated, never connected, and therefore has no multiplexer. `startRtt` named it anyway and
+     * the session failed with "stream 3 has no RSP multiplexer; Agent-side RTT needs
+     * debugFlags.rspMux" -- a flag that could not have helped, because the mux was present on a
+     * different stream.
+     *
+     * To be clear about *why* `targetProcessor`, because it is not an RTT question at all: RTT may
+     * well be running on a core nobody is debugging, and that is fine -- every core reaches the
+     * control block through the same memory interface, so any mux can read it. What is not
+     * interchangeable is the stream: only the one GDB connected to has a socket, and only a socket
+     * can have a multiplexer. `targetProcessor` names that stream, and that is the whole reason.
+     */
+    public controllerGdbStreamId(): number | undefined {
+        const wanted = createPortName(this.args.targetProcessor ?? 0);
+        for (const [stream_id, pInfo] of this.streamIdToPortInfo) {
+            if (pInfo.stream_id_str === wanted) {
+                return stream_id;
+            }
+        }
+        return undefined;
+    }
+
+    /**
+     * Ask the Agent to run RTT on the controller connection's multiplexer.
+     *
+     * Returns one stream id per up channel. Those are ordinary funnel streams, so their data
+     * arrives through `registerRawStream` and needs no new transport.
+     */
+    public async startRtt(config: RttStartConfig): Promise<RttChannelStream[]> {
+        const stream_id = this.controllerGdbStreamId();
+        if (stream_id === undefined) {
+            throw new Error("no controller gdb stream is registered with the proxy; cannot start Agent-side RTT");
+        }
+        const ret = await this.sendControlCommand({
+            seq: this.nextSeq++,
+            method: "startRtt",
+            params: { stream_id, config },
+        });
+        const channels = (ret as any)?.startRtt?.channels;
+        if (!Array.isArray(channels) || channels.length === 0) {
+            throw new Error("the Agent started RTT but named no channel streams");
+        }
+        return channels as RttChannelStream[];
+    }
+
+    public async stopRtt(): Promise<void> {
+        if (this.endingSession || !this.socket) {
+            return; // Session teardown releases it anyway.
+        }
+        try {
+            await this.sendControlCommand({ seq: this.nextSeq++, method: "stopRtt" });
+        } catch (err) {
+            this.logError(`Failed to stop Agent-side RTT: ${err}`);
+        }
+    }
+
+    /**
+     * Tell the Agent that a local consumer has gone, so it can release its connection to the
+     * gdb-server.
+     *
+     * The Agent cannot see this for itself: the consumer's socket terminates here, and the funnel
+     * carries no signal for it. Without this the Agent kept feeding a stream nobody would read, and a
+     * duplicated gdb stream held a `-gdb-max-connections` slot for the rest of the session.
+     *
+     * Best effort by design. It is called while tearing something down, so a failure is logged and
+     * dropped rather than propagated into a path that has nowhere to report it.
+     */
+    public async closeStream(stream_id: number): Promise<void> {
+        if (this.endingSession || !this.socket) {
+            return; // Session teardown releases everything anyway.
+        }
+        try {
+            await this.sendControlCommand({ seq: this.nextSeq++, method: "closeStream", params: { stream_id } });
+            this.logDebug(`Agent released stream ${stream_id}`);
+            // Prune our own routing rather than waiting for the Agent's StreamClosed echo. The echo
+            // normally does arrive -- shutting the connection down makes that stream's forwarder
+            // report EOF -- but not if the Agent had nothing left to shut down, and the entry would
+            // then linger. Only for a duplicate: the original's listener belongs to the session and
+            // its teardown releases it.
+            const server = this.clientStreams.get(stream_id);
+            if (server && stream_id !== server.pInfo.stream_id) {
+                this.clientStreams.delete(stream_id);
+                this.streamIdToPortInfo.delete(stream_id);
+            }
+        } catch (err) {
+            this.logError(`Failed to release stream ${stream_id} on the agent: ${err}`);
         }
     }
 }
@@ -706,22 +960,57 @@ export class ProxyClient extends EventEmitter {
 export class RemoteServer {
     private endingSession: boolean = false;
     private server: net.Server | null = null;
+    /** Settles the promise `initialize()` returns, from the listener's `listening`/`error` events. */
+    private settleListen: (e: Error | null) => void = () => undefined;
     private sockets: Array<RemoteStream> = [];
     private socketsByStreamId: Map<number, RemoteStream> = new Map();
     constructor(
         private proxyManager: ProxyClient,
         public portDef: TcpPortDef,
         public pInfo: PortReservedInfo,
-    ) { }
+    ) {}
 
-    public async initialize() {
+    /**
+     * Bind the local listener that a consumer (GDB, an SWO viewer, ...) connects to.
+     *
+     * Resolves once the port is actually bound, and rejects if it cannot be. It used to resolve as
+     * soon as `listen()` returned, so a bind failure was unobservable to the caller -- and with no
+     * `error` handler on the server, `EADDRINUSE` was *thrown* rather than reported, ending the debug
+     * adapter instead of naming the local port that was in use.
+     */
+    public async initialize(): Promise<void> {
+        // Created before the listener, settled by whichever of listening/error arrives, and awaited
+        // at the end of this method -- so callers learn the outcome of the bind rather than only that
+        // `listen()` was called.
+        const bound = new Promise<void>((resolve, reject) => {
+            this.settleListen = (e: Error | null) => {
+                this.settleListen = () => undefined; // once only; a listener can error after binding
+                if (e) {
+                    reject(e);
+                } else {
+                    resolve();
+                }
+            };
+        });
         const cleanupSocket = (socket: net.Socket) => {
+            const gone = this.sockets.find((s) => s.socket === socket);
             this.sockets = this.sockets.filter((s) => s.socket !== socket);
             this.socketsByStreamId.forEach((s, stream_id) => {
                 if (s.socket === socket) {
                     this.socketsByStreamId.delete(stream_id);
                 }
             });
+            // Tell the Agent, so it can release its own connection to the gdb-server. This is the
+            // only place that can: the consumer's socket terminates here, and the Agent has no way to
+            // observe it. Skipped for a consumer that never got a stream id, and during session
+            // teardown, which releases everything anyway.
+            //
+            // Not reached when we closed the consumer ourselves -- closeStream() and close() both
+            // remove it from `sockets` before destroying it, so `gone` is undefined and the Agent is
+            // not told about a close it asked for.
+            if (gone && gone.stream_id >= 0 && !this.endingSession) {
+                void this.proxyManager.closeStream(gone.stream_id);
+            }
         };
         this.server = net
             .createServer(async (socket) => {
@@ -732,8 +1021,10 @@ export class RemoteServer {
                 socket.on("error", (e) => {
                     cleanupSocket(socket);
                     if (!this.endingSession) {
+                        // Reported, never thrown. A throw from inside an event handler is an uncaught
+                        // exception that reaches the process-level catchall, and an ECONNRESET from a
+                        // GDB that was killed is ordinary -- it must not be able to end the adapter.
                         this.proxyManager.logError(`Error on client socket for ${this.pInfo.stream_id_str}: ${e.message}`);
-                        throw new Error(`Error on client socket for ${this.pInfo.stream_id_str}, ${e}`);
                     }
                 });
 
@@ -755,9 +1046,11 @@ export class RemoteServer {
                 let success = false;
                 try {
                     if (this.sockets.length === 1 && this.pInfo.status === "connected") {
-                        // Proxy has already started this stream (e.g. from streamStarted event).
-                        // Avoid an extra control-plane round trip so strict gdb-servers can receive
-                        // the initial ACK path immediately.
+                        // A *re*connect: status only becomes "connected" once an earlier
+                        // startStream succeeded, and sockets was emptied when that client went
+                        // away. The proxy's connection to the gdb-server never closed, so reuse
+                        // the stream id rather than spending a control round trip on it -- which
+                        // also lets a strict gdb-server see the initial ACK path immediately.
                         stream.setStreamId(this.pInfo.stream_id);
                         success = true;
                     } else if (this.sockets.length > 1) {
@@ -777,6 +1070,14 @@ export class RemoteServer {
                 this.portDef.remotePort = this.pInfo.port;
                 this.proxyManager.logDebug(`Local server for stream ${this.pInfo.stream_id_str} is listening on port ${this.portDef.localPort}, forwarding to remote port ${this.pInfo.port}`);
                 this.proxyManager.emit("streamStarted", this.portDef);
+                this.settleListen(null);
+            })
+            .on("error", (e: Error) => {
+                // An unhandled 'error' event on an EventEmitter is rethrown by Node, so without this
+                // a port already in use ended the adapter rather than being reported.
+                this.proxyManager.logError(`Local listener for stream ${this.pInfo.stream_id_str} failed on port ${this.portDef.localPort}: ${e.message}`);
+                this.server = null;
+                this.settleListen(e);
             })
             // Loopback, explicitly. `listen(port)` with no host binds 0.0.0.0, which put the
             // gdb-server's RSP, tcl and telnet endpoints on every interface -- tcl and telnet
@@ -785,6 +1086,7 @@ export class RemoteServer {
             // this machine by construction, and the far side is reached through the proxy's
             // control socket, never through this listener.
             .listen(this.portDef.localPort, "127.0.0.1");
+        return bound;
     }
 
     private startStream(stream: RemoteStream, method: "startStream" | "duplicateStream" = "startStream"): Promise<boolean> {
@@ -830,7 +1132,43 @@ export class RemoteServer {
         this.socketsByStreamId.set(new_stream_id, stream);
     }
 
-    close() {
+    /**
+     * Close one consumer's connection, leaving the listener and every other consumer alone.
+     *
+     * The counterpart to `close()`, which is session teardown. Keeping them separate is the whole
+     * point: they were the same method, so closing any stream id closed all of them.
+     */
+    public closeStream(stream_id: number) {
+        const stream = this.socketsByStreamId.get(stream_id);
+        if (!stream) {
+            this.proxyManager.logDebug(`closeStream: no consumer with stream_id ${stream_id}`);
+            return;
+        }
+        this.socketsByStreamId.delete(stream_id);
+        this.sockets = this.sockets.filter((s) => s !== stream);
+        stream.close();
+    }
+
+    /**
+     * Unbind the listener and drop every consumer on it. Session teardown, in other words.
+     *
+     * `notifyAgent` exists for the one caller that is *not* teardown: `handleStreamClosed` for the
+     * original stream id. Anything else on this listener is a duplicate the Agent still believes is
+     * live, holding its own connection to the gdb-server -- and a `-gdb-max-connections` slot with
+     * it. Setting `endingSession` first is what silences `cleanupSocket`, so the report has to
+     * happen before that, not from the socket's own `close` event.
+     *
+     * It stays off for real teardown, where the session releases everything anyway and a control
+     * round trip per consumer on the way out buys nothing.
+     */
+    close(notifyAgent = false) {
+        if (notifyAgent) {
+            for (const s of this.sockets) {
+                if (s.stream_id >= 0 && s.stream_id !== this.pInfo.stream_id) {
+                    void this.proxyManager.closeStream(s.stream_id);
+                }
+            }
+        }
         this.endingSession = true;
         if (this.server) {
             this.sockets.forEach((s) => s.socket.destroy());
@@ -889,12 +1227,14 @@ export class RemoteStream {
         this.proxyManager.logDebug(`Stream ${this.streamLocalName} is now connected to proxy as ${this.streamRemoteName}`);
         if (this.toServerBuffer.length > 0) {
             this.dataFromClent(this.toServerBuffer);
+            this.toServerBuffer = Buffer.alloc(0);
         }
         if (this.fromServerBuffer.length > 0) {
             // When does this happen? We buffer data from the server when the stream is not connected, but if the stream is not connected,
             // how do we get data from the server? Maybe the stream can be in a state where it is not fully connected but can still
             // receive data?
             this.dataFromServer(this.fromServerBuffer);
+            this.fromServerBuffer = Buffer.alloc(0);
         }
     }
 
@@ -918,6 +1258,11 @@ export class RemoteStream {
             this.socket.write(data);
             this.fromServerBuffer = Buffer.alloc(0);
         }
+    }
+
+    /** Drop this consumer's socket. Its `close` event prunes it from the server's bookkeeping. */
+    public close() {
+        this.socket.destroy();
     }
 
     dataFromClent(data: Buffer) {

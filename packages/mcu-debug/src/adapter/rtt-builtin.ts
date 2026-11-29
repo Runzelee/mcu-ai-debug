@@ -10,6 +10,7 @@ import { RTTConfiguration, RTTServerHelper } from "./servers/common";
 import { EventEmitter } from "events";
 import { DebugProtocol } from "@vscode/debugprotocol";
 import { Decoder, DecoderSpec, TcpPortScanner } from "@mcu-debug/shared";
+import { ThroughputMonitor } from "../common/throughput-monitor";
 
 /**
  * RTT Up/Down-Buffer Descriptor Offsets (32-bit)
@@ -24,6 +25,10 @@ const OFF_RDOFF = 16 - 4; // uint32_t (Host writes)
 const OFF_FLAGS = 20 - 4; // uint32_t       // We ignore flags for now
 
 const SIZEOF_RTT_BUFFER_DESC = 16; // Total size of one buffer descriptor, after name pointer, and ignore flags
+
+/// Default polling interval for the RTT poll thread.
+/// Don't forget to update definition.js if you change this value.
+const DEFAULT_POLLING_INTERVAL_MS = 100;
 
 export interface RttBufferDescriptor {
     // nameAddr: number;
@@ -69,9 +74,9 @@ export class RttBufferManager extends EventEmitter {
     private transport: RttTransport | null = null;
     private cbAddr: bigint = 0n; // Address of _SEGGER_RTT (RTT Control Block)
     private searchStr: string = "SEGGER RTT";
-    private intervalMs = 100; // ms
+    private intervalMs = DEFAULT_POLLING_INTERVAL_MS; // ms
     private measureThroughput = true;
-    private throughputMonitor: ThroughputMonitor;
+    private throughputMonitor: ThroughputMonitor | undefined;
 
     // In the future, we may support multiple channels
     private numRdChannels: number = 0;
@@ -96,7 +101,11 @@ export class RttBufferManager extends EventEmitter {
         this.mainSession.gdbInstance.on(GdbEventNames.Stopped, this.onStopped.bind(this));
         this.mainSession.gdbInstance.on(GdbEventNames.Running, this.onRunning.bind(this));
         this.mainSession.gdbInstance.on(GdbEventNames.Exited, this.onExited.bind(this));
-        this.throughputMonitor = new ThroughputMonitor(this.mainSession);
+        if (this.measureThroughput) {
+            this.throughputMonitor = new ThroughputMonitor((msg) => this.mainSession.handleMsg(Stdout, msg + "\n"), "RTT builtin");
+        } else {
+            this.throughputMonitor = undefined;
+        }
     }
 
     private setTransport(transport: RttTransport) {
@@ -112,14 +121,15 @@ export class RttBufferManager extends EventEmitter {
 
     async start(transport: RttTransport) {
         try {
-            this.config = this.mainSession.args.pvtRttConfig;
+            this.config = this.mainSession.args.rttConfig;
             if (!this.config || !this.config.enabled) {
                 throw new Error("RTT is not enabled in the configuration. This method should not have been called.");
             }
-            this.intervalMs = this.config?.polling_interval ?? 100;
-            if (this.intervalMs < 50) {
-                // Something less than 50, allow it, but warn
-                this.mainSession.handleMsg(Stderr, "Warning: RTT polling interval too low. Setting to minimum of 50 ms.\n");
+            this.intervalMs = this.config?.polling_interval ?? DEFAULT_POLLING_INTERVAL_MS;
+            if (this.intervalMs < this.minIntervalMs) {
+                // Something less than 20, allow it, but warn
+                this.mainSession.handleMsg(Stderr, `Warning: RTT polling interval ${this.intervalMs} too low (< ${this.minIntervalMs}ms). Text windows may not be able to keep up\n`);
+                this.intervalMs = this.minIntervalMs;
             }
 
             this.cbAddr = parseAddress(this.config?.address || "0");
@@ -173,7 +183,7 @@ export class RttBufferManager extends EventEmitter {
             const updateWriteForChunk = async (chunk: Buffer) => {
                 return new Promise<void>(async (resolve, reject) => {
                     this.transport?.onRttDataRead(channel, chunk);
-                    if (this.measureThroughput) {
+                    if (this.throughputMonitor) {
                         this.throughputMonitor.record(chunk);
                     }
                     // 4. Move the pointer to unblock FW
@@ -264,7 +274,15 @@ export class RttBufferManager extends EventEmitter {
         }
     }
 
+    private badChannels: Set<number> = new Set();
     private async drainWriteBuffer(channel: number): Promise<void> {
+        if (channel < 0 || channel >= this.numRdChannels) {
+            if (!this.badChannels.has(channel)) {
+                this.mainSession.handleMsg(Stderr, `Invalid RTT channel: ${channel}. Writes not allowed to this channel\n`);
+                this.badChannels.add(channel);
+            }
+            return;
+        }
         const chInfo = this.channels[channel];
         // 1. Calculate the start of this channel's descriptor
         // Control Block = ID (16) + MaxUp (4) + MaxDown (4) = 24 bytes header
@@ -274,14 +292,12 @@ export class RttBufferManager extends EventEmitter {
 
         // Try to write as much as possible
         while (chInfo.wrBuffer.length > 0) {
-            let spaceAvailable: number;
-            if (rttDesc.rdOff <= rttDesc.wrOff) {
-                // Free space is from wrOff to end, plus from start to rdOff - 1
-                spaceAvailable = rttDesc.size - rttDesc.wrOff + (rttDesc.rdOff > 0 ? rttDesc.rdOff - 1 : 0);
-            } else {
-                // Free space is from wrOff to rdOff - 1
-                spaceAvailable = rttDesc.rdOff - rttDesc.wrOff - 1;
-            }
+            // One byte of the buffer is always left unused, because WrOff == RdOff is how the
+            // target recognises an *empty* buffer. The old form special-cased rdOff === 0 as
+            // `size - wrOff`, one too many: writing that many bytes set WrOff back to RdOff and
+            // the target saw an empty buffer instead of a full one, silently discarding the lot.
+            const used = rttDesc.wrOff >= rttDesc.rdOff ? rttDesc.wrOff - rttDesc.rdOff : rttDesc.size - rttDesc.rdOff + rttDesc.wrOff;
+            const spaceAvailable = rttDesc.size - 1 - used;
 
             if (spaceAvailable === 0) {
                 // No space available, exit the loop. Catch next time.
@@ -312,6 +328,11 @@ export class RttBufferManager extends EventEmitter {
                 newWrOff -= rttDesc.size;
             }
             await this.memoryManager.writeWord(descAddr + 4n + BigInt(OFF_WROFF), newWrOff);
+            // Keep the local copy in step with the target. Without this, a second pass round the
+            // loop recomputed the space and the destination from the *old* WrOff, so a write
+            // larger than the free space overwrote its own first bytes and left WrOff short --
+            // scrambling the data and losing everything before the final pass.
+            rttDesc.wrOff = newWrOff;
 
             // Remove written data from buffer
             chInfo.wrBuffer = chInfo.wrBuffer.subarray(bytesToWrite);
@@ -331,6 +352,8 @@ export class RttBufferManager extends EventEmitter {
     }
 
     // Start polling at regular intervals. We are either polling to find the RTT block, or to drain it.
+    private inInnerPoll: boolean = false;
+    private readonly minIntervalMs: number = 1;
     private async startPoll() {
         if (this.disableRtt) {
             return;
@@ -339,16 +362,25 @@ export class RttBufferManager extends EventEmitter {
         if (this.sessionStatus === "stopped") {
             stop = true;
         }
-        await this.doInnerPoll();
+        const now = Date.now();
+        if (!this.inInnerPoll) {
+            await this.doInnerPoll();
+        }
         if (!stop) {
+            let delta = this.intervalMs - (Date.now() - now);
+            if (delta <= 0) {
+                // We missed the previous interval, so use the minimum interval instead
+                delta = this.minIntervalMs;
+            }
             setTimeout(() => {
                 this.startPoll();
-            }, this.intervalMs);
+            }, delta);
         }
     }
 
     private async doInnerPoll() {
         try {
+            this.inInnerPoll = true;
             if (this.disableRtt) {
                 return;
             }
@@ -379,6 +411,8 @@ export class RttBufferManager extends EventEmitter {
             }
         } catch (e) {
             // console.error("RTT Poll error:", e);
+        } finally {
+            this.inInnerPoll = false;
         }
     }
 
@@ -393,7 +427,11 @@ export class RttBufferManager extends EventEmitter {
         }
         if (this.initialized) {
             this.startPoll();
-            this.throughputMonitor = new ThroughputMonitor(this.mainSession);
+            if (this.measureThroughput) {
+                this.throughputMonitor = new ThroughputMonitor((msg) => this.mainSession.handleMsg(Stdout, msg + "\n"), "RTT builtin");
+            } else {
+                this.throughputMonitor = undefined;
+            }
         }
     }
 
@@ -403,6 +441,8 @@ export class RttBufferManager extends EventEmitter {
             clearTimeout(this.onStoppedTimer);
             this.onStoppedTimer = null;
         }
+        // Don't change internal status immediately; wait for the debounce timer to elapse.
+        // We want to drain any pending RTT data before fully acknowledging the stop.
         this.onStoppedTimer = setTimeout(() => {
             if (this.onStoppedTimer) {
                 clearTimeout(this.onStoppedTimer);
@@ -473,7 +513,7 @@ export class RttTcpServer extends EventEmitter implements RttTransport {
 
     // Im the future, we may support multiple channels
     async setPort(channels: number[]): Promise<void> {
-        this.config = this.mainSession.args.pvtRttConfig;
+        this.config = this.mainSession.args.rttConfig;
         if (!this.config || !this.config.enabled) {
             throw new Error("RTT configuration not found or not enabled. This method should not have been called.");
         }
@@ -490,14 +530,14 @@ export class RttTcpServer extends EventEmitter implements RttTransport {
             }
             this.ports.set(channel, portNum);
         }
-        const host = this.config?.useBuiltinRTT?.hostName || "127.0.0.1";
+        const host = this.config?.serve?.hostName || "127.0.0.1";
         // Unlike the gdb-server RTT ports, these are bound by us. A reservation is a live listening
         // socket, so it has to be handed back before start() can bind. Everything else was already
         // released at 'ports-done', and no allocation happens after this point.
         await TcpPortScanner.releaseHeldPorts();
         await this.start(host, helper);
         setTimeout(() => {
-            helper.emitConfigures(this.config!, this);
+            helper.emitConfigures(this.config!, this, true);
         }, 20);
     }
 
@@ -603,46 +643,5 @@ export class RttTcpServer extends EventEmitter implements RttTransport {
             this.removeAllListeners();
             this.server = null;
         }
-    }
-}
-
-export class ThroughputMonitor {
-    private totalBytes = 0;
-    private messageCount = 0;
-    private startTime = Date.now();
-    private lastReportTime = Date.now();
-
-    constructor(private mainSession: GDBDebugSession) { }
-
-    /** Call this inside your RTT poll logic when data arrives */
-    public record(buffer: Buffer, msgCount: number = 1) {
-        if (this.messageCount === 0) {
-            this.startTime = Date.now();
-            this.lastReportTime = this.startTime;
-        }
-        this.totalBytes += buffer.length;
-        this.messageCount += msgCount;
-
-        const now = Date.now();
-        const delta = now - this.lastReportTime;
-
-        // Report every 5 seconds
-        if (delta > 5000) {
-            this.report(delta);
-            this.lastReportTime = now;
-        }
-    }
-
-    public report(deltaMs: number) {
-        const seconds = deltaMs / 1000;
-        const bps = (this.totalBytes / seconds).toFixed(2);
-        const msgPerSec = (this.messageCount / seconds).toFixed(1);
-        const uptime = ((Date.now() - this.startTime) / 1000).toFixed(1);
-
-        this.mainSession.handleMsg(Stdout, `[RTT Stats] Uptime: ${uptime}s | ${bps} Bytes/sec | ${msgPerSec} Msgs/sec`);
-
-        // Reset counters for next window
-        this.totalBytes = 0;
-        this.messageCount = 0;
     }
 }

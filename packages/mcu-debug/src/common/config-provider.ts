@@ -11,6 +11,9 @@ import {
     defSymbolFile,
     ConfigurationArguments,
     substituteEnvVarsInConfig,
+    HostConfig,
+    RttEngine,
+    resolveRttEngine,
 } from "../adapter/servers/common";
 import { IHostAdapter } from "./host-adapter";
 import { logger } from "./logger";
@@ -39,7 +42,10 @@ const OPENOCD_VALID_RTOS: string[] = [
 const JLINK_VALID_RTOS: string[] = ["Azure", "ChibiOS", "embOS", "FreeRTOS", "NuttX", "Zephyr"];
 
 export class McuDebugConfigurationProviderBase {
-    constructor(protected readonly hostAdapter: IHostAdapter, private isCli: boolean = false) { }
+    constructor(
+        protected readonly hostAdapter: IHostAdapter,
+        private isCli: boolean = false,
+    ) {}
 
     public provideDebugConfigurations(): { [key: string]: any }[] {
         return [
@@ -150,16 +156,12 @@ export class McuDebugConfigurationProviderBase {
         } else if (!config.rttConfig.decoders) {
             config.rttConfig.decoders = [];
         }
-        if (config.rttConfig?.enabled && typeof config.rttConfig.useBuiltinRTT === "boolean") {
-            if (config.rttConfig.useBuiltinRTT) {
-                config.rttConfig.useBuiltinRTT = { enabled: true };
-            } else {
-                delete config.rttConfig.useBuiltinRTT;
-            }
-        }
 
         if (!config.graphConfig) {
             config.graphConfig = [];
+        }
+        if (!config.preConnectCommands) {
+            config.preConnectCommands = [];
         }
         if (!config.preLaunchCommands) {
             config.preLaunchCommands = [];
@@ -267,18 +269,79 @@ export class McuDebugConfigurationProviderBase {
         return config;
     }
 
+    /**
+     * Resolve the RTT engine after VS Code or the CLI has substituted launch variables.
+     */
+    private verifyRttConfiguration(config: ConfigOptions): string | null {
+        const cfg = config.rttConfig;
+        if (!cfg) {
+            return null;
+        }
+        if (cfg.useBuiltinRTT !== undefined) {
+            const legacy = cfg.useBuiltinRTT;
+            const builtIn = legacy === true || (typeof legacy === "object" && legacy?.enabled === true);
+            cfg.engine ??= builtIn ? "builtin-typescript" : "gdb-server";
+            if (builtIn && typeof legacy === "object") {
+                cfg.serve = { hostName: legacy.hostName, tcpPort: legacy.tcpPort, ...cfg.serve };
+            }
+            delete cfg.useBuiltinRTT;
+        }
+        const valid: RttEngine[] = ["auto", "builtin-rust", "builtin-typescript", "gdb-server"];
+        if (cfg.engine !== undefined && !valid.includes(cfg.engine)) {
+            return `launch.json: "rttConfig.engine" must be one of ${valid.map((v) => `"${v}"`).join(", ")}, not "${cfg.engine}".`;
+        }
+
+        const resolved = resolveRttEngine(cfg, config.servertype, config.debugFlags?.rspMux);
+        if (!resolved) {
+            return null;
+        }
+        if (resolved.error) {
+            // This notification is the whole conversation. Returning a message from here makes the
+            // resolver return `undefined`, which stops VS Code starting the debug adapter at all --
+            // so there is no Debug Console, no session, and no second chance to explain. Hence the
+            // remedy travels with the cause.
+            return `launch.json: "rttConfig.engine": "${cfg.engine}" cannot be used -- ${resolved.why}. ${resolved.remedy}`;
+        }
+        // Written back, so the adapter, the frontend and the CLI all read one concrete value, and so
+        // `get-arguments` shows what actually ran. Safe to re-run: see `resolveRttEngine`.
+        cfg.engine = resolved.engine;
+        if (resolved.why) {
+            // Only ever set, never cleared. The CLI resolves a configuration twice, and the second
+            // pass sees the concrete value this one wrote -- an explicit ask, which needs no
+            // explanation and would otherwise wipe the explanation the first pass produced.
+            cfg.pvtEngineNote = resolved.why;
+        }
+        return null;
+    }
+
     public async resolveDebugConfigurationWithSubstitutedVariables(folderPath: string | undefined, config: ConfigOptions): Promise<ConfigOptions | undefined> {
+        const remoteName = this.hostAdapter.getRemoteName();
+        if (!remoteName) {
+            // This not a remote session. If no hostConfig is specified, we default to local.
+            let hc = config.hostConfig as HostConfig | undefined | null | boolean;
+            const isSsh = hc && typeof hc === "object" && hc?.type === "ssh" && hc?.enabled;
+            if (!isSsh && (hc === undefined || hc === null || typeof hc === "boolean")) {
+                config.hostConfig = { type: "local", enabled: true };
+            } else if (!isSsh) {
+                // If ssh then can't assume local
+                hc.type = "local"; // auto becomes local by default
+                hc.enabled = true;
+            }
+        }
         if (typeof config.hostConfig === "boolean") {
             if (config.hostConfig === false) {
-                config.hostConfig = undefined;
+                config.hostConfig = { type: "local", enabled: true };
             } else {
-                config.hostConfig = { enabled: true, type: "auto" };
+                config.hostConfig = { type: "auto", enabled: true };
             }
+        }
+        if (!config.hostConfig?.enabled) {
+            config.hostConfig = { type: "local", enabled: true };
         }
         if (config.hostConfig?.enabled && config.hostConfig?.type === "auto" && !this.hostAdapter.getRemoteName()) {
             config.hostConfig = undefined;
         }
-        if (!config.hostConfig?.pvtResolved) {
+        if (config.hostConfig && !config.hostConfig.pvtResolved) {
             try {
                 await this.hostAdapter.handleHostConfig(config.hostConfig, () => delete (config as any).hostConfig);
                 if (config.hostConfig) {
@@ -305,14 +368,14 @@ export class McuDebugConfigurationProviderBase {
         this.validateLoadAndSymbolFiles(config, cwd);
 
         if (config.liveWatch?.enabled) {
-            const supportedList = ["openocd", "jlink", "stlink"];
+            const supportedList = ["openocd", "jlink", "stlink", "pyocd"];
             if (supportedList.indexOf(config.servertype) < 0) {
                 const str = supportedList.join(", ");
                 this.hostAdapter.showInfo(
                     `Live watch is not officially supported for servertype '${config.servertype}'. ` +
-                    `Only ${str} are supported and tested. ` +
-                    `Report back to us if it works with your servertype '${config.servertype}'.\n \n` +
-                    'If you are using an "external" servertype and it is working for you, then you can safely ignore this message. ',
+                        `Only ${str} are supported and tested. ` +
+                        `Report back to us if it works with your servertype '${config.servertype}'.\n \n` +
+                        'If you are using an "external" servertype and it is working for you, then you can safely ignore this message. ',
                 );
             }
         }
@@ -326,6 +389,11 @@ export class McuDebugConfigurationProviderBase {
                 /* config.servertype was already checked in resolveDebugConfiguration */
                 validationResponse = null;
                 break;
+        }
+        // Resolved here, the later of the two resolvers, so `servertype` and `debugFlags` are final
+        // and this is the one place that decides which RTT engine runs. See `resolveRttEngine`.
+        if (!validationResponse) {
+            validationResponse = this.verifyRttConfiguration(config);
         }
         if (validationResponse) {
             this.hostAdapter.showError(validationResponse);

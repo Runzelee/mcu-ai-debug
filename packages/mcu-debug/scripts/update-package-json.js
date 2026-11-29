@@ -261,7 +261,7 @@ function updatePackageJson() {
 
     // Keep packaging scripts non-recursive.
     if (pkg.scripts) {
-        pkg.scripts["vscode:prepublish"] = "npm run build-all";
+        pkg.scripts["vscode:prepublish"] = "npm --prefix ../shared run build && npm run build:ts";
         pkg.scripts["package"] = "vsce package --no-dependencies";
 
         // Unified VSIX is the default packaging strategy.
@@ -326,8 +326,26 @@ function generateMarkdownReference() {
         if (node.properties && typeof node.properties === "object") return false;
         if (node.type && node.type !== "object") return true;
 
-        const hasNestedKeys = Object.keys(node).some(key => {
-            if (["type", "description", "default", "enum", "properties", "items", "required", "anyOf", "oneOf", "deprecationMessage", "minimum", "maximum", "multipleOf", "pattern", "additionalProperties"].includes(key)) {
+        const hasNestedKeys = Object.keys(node).some((key) => {
+            if (
+                [
+                    "type",
+                    "description",
+                    "default",
+                    "enum",
+                    "properties",
+                    "items",
+                    "required",
+                    "anyOf",
+                    "oneOf",
+                    "deprecationMessage",
+                    "minimum",
+                    "maximum",
+                    "multipleOf",
+                    "pattern",
+                    "additionalProperties",
+                ].includes(key)
+            ) {
                 return false;
             }
             const val = node[key];
@@ -342,13 +360,35 @@ function generateMarkdownReference() {
     function recurse(node, pathStr) {
         if (!node || typeof node !== "object") return;
 
-        const hasNestedItems = node.type === "array" && node.items && typeof node.items === "object" &&
-            (node.items.properties || Object.keys(node.items).some(k => {
-                if (["type", "description", "default", "enum", "properties", "items", "required", "anyOf", "oneOf", "deprecationMessage", "minimum", "maximum", "multipleOf", "pattern", "additionalProperties"].includes(k)) {
-                    return false;
-                }
-                return node.items[k] && typeof node.items[k] === "object";
-            }));
+        const hasNestedItems =
+            node.type === "array" &&
+            node.items &&
+            typeof node.items === "object" &&
+            (node.items.properties ||
+                Object.keys(node.items).some((k) => {
+                    if (
+                        [
+                            "type",
+                            "description",
+                            "default",
+                            "enum",
+                            "properties",
+                            "items",
+                            "required",
+                            "anyOf",
+                            "oneOf",
+                            "deprecationMessage",
+                            "minimum",
+                            "maximum",
+                            "multipleOf",
+                            "pattern",
+                            "additionalProperties",
+                        ].includes(k)
+                    ) {
+                        return false;
+                    }
+                    return node.items[k] && typeof node.items[k] === "object";
+                }));
 
         if (hasNestedItems) {
             if (node.description) {
@@ -357,7 +397,7 @@ function generateMarkdownReference() {
                     type: "array",
                     description: node.description,
                     default: node.default,
-                    raw: node
+                    raw: node,
                 });
             }
             recurse(node.items, `${pathStr}[]`);
@@ -367,10 +407,10 @@ function generateMarkdownReference() {
         if (isLeaf(node)) {
             leaves.push({
                 name: pathStr,
-                type: Array.isArray(node.type) ? node.type.join(" | ") : (node.type || "any"),
+                type: Array.isArray(node.type) ? node.type.join(" | ") : node.type || "any",
                 description: node.description || "",
                 default: node.default,
-                raw: node
+                raw: node,
             });
             return;
         }
@@ -382,7 +422,7 @@ function generateMarkdownReference() {
                     type: node.type.join(" | "),
                     description: node.description,
                     default: node.default,
-                    raw: node
+                    raw: node,
                 });
             }
             for (const [key, val] of Object.entries(node.properties)) {
@@ -392,7 +432,25 @@ function generateMarkdownReference() {
         }
 
         const entries = Object.entries(node).filter(([key, val]) => {
-            if (["type", "description", "default", "enum", "properties", "items", "required", "anyOf", "oneOf", "deprecationMessage", "minimum", "maximum", "multipleOf", "pattern", "additionalProperties"].includes(key)) {
+            if (
+                [
+                    "type",
+                    "description",
+                    "default",
+                    "enum",
+                    "properties",
+                    "items",
+                    "required",
+                    "anyOf",
+                    "oneOf",
+                    "deprecationMessage",
+                    "minimum",
+                    "maximum",
+                    "multipleOf",
+                    "pattern",
+                    "additionalProperties",
+                ].includes(key)
+            ) {
                 return false;
             }
             return val && typeof val === "object";
@@ -475,24 +533,14 @@ This document provides a complete, flattened list of all properties supported in
         let descParts = [];
         if (!isEmptyDefault(leaf.default)) {
             const defaultStr = typeof leaf.default === "object" ? JSON.stringify(leaf.default) : String(leaf.default);
-            const escapedDefaultStr = defaultStr
-                .replace(/</g, "&lt;")
-                .replace(/>/g, "&gt;")
-                .replace(/\{/g, "\\{")
-                .replace(/\}/g, "\\}");
+            const escapedDefaultStr = defaultStr.replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\{/g, "\\{").replace(/\}/g, "\\}");
             descParts.push(`**Default:** \`${escapedDefaultStr}\``);
         }
         if (leaf.description) {
-            const escapedDesc = leaf.description.trim()
-                .replace(/</g, "&lt;")
-                .replace(/>/g, "&gt;")
-                .replace(/\{/g, "\\{")
-                .replace(/\}/g, "\\}");
+            const escapedDesc = leaf.description.trim().replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\{/g, "\\{").replace(/\}/g, "\\}");
             descParts.push(escapedDesc);
         }
-        const descCol = descParts.join("<br/>")
-            .replace(/\|/g, "\\|")
-            .replace(/\n/g, " ");
+        const descCol = descParts.join("<br/>").replace(/\|/g, "\\|").replace(/\n/g, " ");
 
         mdContent += `| ${nameCol} | ${typeCol} | ${modeCol} | ${descCol} |\n`;
     }

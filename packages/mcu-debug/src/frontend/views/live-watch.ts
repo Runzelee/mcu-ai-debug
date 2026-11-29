@@ -32,6 +32,7 @@ import {
 } from "../../adapter/custom-requests";
 import { VarUpdateRecord } from "../../adapter/gdb-mi/mi-types";
 import { ConfigurationArguments } from "../../adapter/servers/common";
+import { formatLiveValue, LiveWatchFormat } from "../../common/live-watch-format";
 import { LiveWatchLogger } from "./live-watch-logger";
 import { LiveWatchGrapher } from "./live-watch-grapher";
 import { parseBatchExpressions } from "./live-watch-batch";
@@ -59,7 +60,7 @@ interface GdbMapUpdater {
     getLiveSessionId: () => string | undefined;
 }
 
-type NodeFormat = "natural" | "hex" | "decimal" | "binary" | "octal";
+type NodeFormat = LiveWatchFormat;
 type LiveWatchSelectionKind = "leaf" | "group";
 
 interface LiveWatchSelectionItem extends vscode.QuickPickItem {
@@ -265,34 +266,7 @@ export class LiveVariableNode {
         if (this.isComposite() || this.format === "natural" || this.value.startsWith("<") || !this.gdbVarName) {
             return displayValue;
         }
-        if (this.format) {
-            const size = this.sizeof || 4;
-            switch (this.format) {
-                case "hex":
-                    displayValue =
-                        "0x" +
-                        BigInt(this.value)
-                            .toString(16)
-                            .padStart(size * 2, "0");
-                    break;
-                case "binary":
-                    displayValue =
-                        "0b" +
-                        BigInt(this.value)
-                            .toString(2)
-                            .padStart(size * 8, "0");
-                    break;
-                case "octal":
-                    displayValue = "0o" + BigInt(this.value).toString(8);
-                    break;
-                case "decimal":
-                    displayValue = BigInt(this.value).toString(10);
-                    break;
-                default:
-                    break;
-            }
-        }
-        return displayValue;
+        return formatLiveValue(displayValue, this.format, this.sizeof);
     }
 
     // Convert to Webview Tree Item
@@ -641,11 +615,11 @@ class LiveVariableNodeMsg extends LiveVariableNode {
         private empty = true,
     ) {
         const dummy: GdbMapUpdater = {
-            addToMap: (gdbName: string, node: LiveVariableNode) => { },
+            addToMap: (gdbName: string, node: LiveVariableNode) => {},
             getFromMap: (gdbName: string): LiveVariableNode | undefined => {
                 return undefined;
             },
-            removeFromMap: (gdbName: string) => { },
+            removeFromMap: (gdbName: string) => {},
             getLiveSessionId: () => undefined,
         };
         super(dummy, parent, "dummy", "dummy");
@@ -1344,7 +1318,7 @@ export class LiveWatchTreeProvider implements TreeViewProviderDelegate, GdbMapUp
             LiveWatchTreeProvider.session = undefined;
             this.fire();
             this.saveState();
-            this.registerClientPromise = undefined
+            this.registerClientPromise = undefined;
             this.liveSessionId = undefined;
         }
     }
@@ -1461,26 +1435,36 @@ export class LiveWatchTreeProvider implements TreeViewProviderDelegate, GdbMapUp
                 (e) => {
                     vscode.window.showErrorMessage("Unable to register Live Watch client with debug adapter. Live Watch will be disabled. $(e)");
                     reject(e);
-                }
+                },
             );
         });
         return this.registerClientPromise;
     }
 
-    public debugSessionStarted(session: vscode.DebugSession) {
+    private _debugSessionStarted(session: vscode.DebugSession): boolean {
         const liveWatch = session.configuration.liveWatch as LiveWatchConfig;
         if (!liveWatch?.enabled) {
             if (!LiveWatchTreeProvider.session && !this.haveRealChildren()) {
                 // Force a child node to be created to provide a Hint
                 this.fire();
             }
-            return;
+            return false;
         }
         if (LiveWatchTreeProvider.session) {
             vscode.window.showErrorMessage("Error: You can have live-watch enabled to only one debug session at a time. Live Watch is already enabled for " + LiveWatchTreeProvider.session.name);
-            return;
+            return false;
         }
         this.resetSession(session);
+        return true;
+    }
+
+    public debugSessionStarted(e: vscode.DebugSessionCustomEvent): boolean {
+        const session = e.session;
+        if (!this._debugSessionStarted(session)) {
+            return false;
+        }
+        this.postInitializeNotification(e);
+        return true;
     }
 
     private resetSession(session: vscode.DebugSession) {
@@ -1511,9 +1495,11 @@ export class LiveWatchTreeProvider implements TreeViewProviderDelegate, GdbMapUp
             const session = LiveWatchTreeProvider.session ?? vscode.debug.activeDebugSession;
             if (session && !hadChildren && this.haveRealChildren() && !this.liveSessionId && !this.disabledSessionIds.has(session.id)) {
                 vscode.window.showInformationMessage(
-                    "Auto registering Live Watch client with debug session '" + session.name +
-                    "'. Consider adding liveWatch configuration to your launch.json. " +
-                    "Auto registering may not work in the future.");
+                    "Auto registering Live Watch client with debug session '" +
+                        session.name +
+                        "'. Consider adding liveWatch configuration to your launch.json. " +
+                        "Auto registering may not work in the future.",
+                );
                 this.resetSession(session);
                 await this.registerAsClient(session);
             }

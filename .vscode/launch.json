@@ -13,7 +13,7 @@
         // "/Users/hdm/mtw37/Dual-CPU_Empty_PSOC6_App/Dual-CPU_Empty_PSOC6_App.code-workspace"
         // "/Users/hdm/rtt/Hello_RTT/mtb-example-hal-hello-world.code-workspace"
         // "/Users/hdm/mtw37/Hello_World",
-        "/Users/hdm/test/mtb37-p6h"
+        // "/Users/hdm/test/mtb37-p6h"
       ],
       "sourceMaps": true,
       "outFiles": [
@@ -90,9 +90,9 @@
       "request": "launch",
       // "cwd": "${workspaceFolder}",
       // "cwd": "/Users/hdm/mtw37/Hello_World",
-      // "cwd": "/Users/hdm/rtt/Hello_RTT",
-      "cwd": "/Users/hdm/test/mtb37-p6h",
-      // "cwd": "c:/Users/hdm/mtw37/Empty_App",
+      "cwd": "/Users/hdm/rtt/Hello_RTT",
+      // "cwd": "/Users/hdm/test/mtb37-p6h",
+      // "cwd": "/Users/hdm/src/stm32f429-rtt",
       "runtimeArgs": [
         "--nolazy",
         "--trace-warnings"
@@ -104,14 +104,13 @@
       "outputCapture": "std",
       "args": [
         "-c",
-        "0",
-        "-d",
+        "open",
         "-l",
         "/tmp/mcu-debug.log"
       ],
       "env": {
         "RUST_BACKTRACE": "1",
-        "PROD_MCU_DEBUG_HELPER": "0"
+        // "PROD_MCU_DEBUG_HELPER": "0"
       },
       "sourceMaps": true,
       "outFiles": [
@@ -123,7 +122,7 @@
       "name": "Debug Rust mcu-debug TUI",
       "type": "lldb",
       "request": "launch",
-      "program": "${workspaceFolder}/packages/mcu-debug/bin/mdbg",
+      "program": "${workspaceFolder}/packages/mcu-debug/bin/mcu-debug-agent",
       "args": [
         "debug",
         "-c",
@@ -163,19 +162,23 @@
     {
       "type": "lldb",
       "request": "launch",
-      "name": "Launch mdbg",
+      "name": "Launch mcu-debug-agent",
       "cargo": {
-        "cwd": "${workspaceFolder}/packages/mdbg",
+        "cwd": "${workspaceFolder}/packages/mcu-debug-agent",
         "args": [
           "build",
-          "--bin=mdbg" // Replace 'yourprogram' with your actual binary name
+          "--bin=mcu-debug-agent" // Replace 'yourprogram' with your actual binary name
         ]
       },
       "program": "${cargo:program}",
       // "args": ["--timing", "--rtt-search", "${workspaceFolder}/mylfs/stm32f429-rtt.elf"],
-      // "args": ["--timing", "--rtt-search", "${workspaceFolder}/mylfs/proj_cm4.elf"],
+      // "args": ["--timing", "--rtt-search", ""],
       "args": [
-        "-h"
+        "--objdump-path",
+        "/Users/hdm/Library/Arduino15/packages/arduino/tools/avr-gcc/7.3.0-atmel3.6.1-arduino7/bin/avr-objdump",
+        "--debug",
+        "--timing",
+        "/Users/hdm/tmp/arduino/static/build/static.ino.elf"
       ],
       "cwd": "${workspaceFolder}/packages/mcu-debug",
       "sourceLanguages": [
@@ -186,13 +189,47 @@
     {
       "type": "lldb",
       "request": "attach",
-      "name": "Attach mdbg",
+      "name": "Attach mcu-debug-agent",
       "pid": "${command:pickMyProcess}",
-      "program": "${workspaceFolder}/packages/mcu-debug/bin/mdbg",
+      "program": "${workspaceFolder}/packages/mcu-debug/bin/mcu-debug-agent",
       "sourceLanguages": [
         "rust"
       ]
-    }
+    },
+    {
+      "name": "Debug Desktop Rust (GDB)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/packages/mcu-debug/bin/mcu-debug-agent",
+      "args": [],
+      "stopAtEntry": false,
+      "cwd": "${workspaceRoot}",
+      "environment": [],
+      "externalConsole": false,
+      "MIMode": "gdb",
+      "setupCommands": [
+        {
+          "description": "Enable pretty-printing for gdb",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        }
+      ]
+    },
+    {
+      "name": "Attach to Proxy Daemon (GDB)",
+      "type": "cppdbg",
+      "request": "attach",
+      "program": "${workspaceFolder}/packages/mcu-debug/bin/mcu-debug-agent",
+      "processId": "${command:pickProcess}", // VS Code will prompt you with a searchable list of running PIDs
+      "MIMode": "gdb",
+      "setupCommands": [
+        {
+          "description": "Enable pretty-printing for gdb",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        }
+      ]
+    },
   ],
   "compounds": [
     {

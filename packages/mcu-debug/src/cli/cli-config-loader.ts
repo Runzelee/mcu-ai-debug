@@ -1,10 +1,24 @@
+// Copyright (c) 2026 MCU-Debug Authors.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 import * as fs from "fs";
 import * as os from "os";
 import path from "path";
 import * as winston from "winston";
-import JSONC from 'jsonc-simple-parser';
-import { ConfigurationArguments, substituteEnvVarsInConfig } from "../adapter/servers/common";
+import JSONC from "jsonc-simple-parser";
+import { ConfigurationArguments, mapConfigStrings, substituteEnvVarsInConfig } from "../adapter/servers/common";
 import { McuDebugConfigurationProviderBase } from "../common/config-provider";
 import { processVarSubstitution } from "../adapter/servers/common";
 import { getHostAdapter } from "../common/host-adapter";
@@ -12,8 +26,8 @@ import { CustomTransport } from "../common/logger";
 import { minimatch } from "minimatch";
 
 export interface ConfigLoaderArgs {
-    json?: string;           // JSON file if any
-    config: string;         // Name of the launch configuration
+    json?: string; // JSON file if any
+    config: string; // Name of the launch configuration
     configParsed?: any;
     builtins?: { [key: string]: string };
     logFile?: string;
@@ -23,7 +37,11 @@ export interface ConfigLoaderArgs {
 // processing variable substitutions, and providing the final configuration object to be used for starting the
 // debug session.
 export class CLIConfigLoader {
-    constructor(private cliArgs: ConfigLoaderArgs, private logger: winston.Logger, private forVscode: boolean) { }
+    constructor(
+        private cliArgs: ConfigLoaderArgs,
+        private logger: winston.Logger,
+        private forVscode: boolean,
+    ) {}
 
     public async loadConfiguration(args: ConfigLoaderArgs): Promise<ConfigurationArguments | undefined> {
         try {
@@ -54,18 +72,22 @@ export class CLIConfigLoader {
             const customTransport = CustomTransport.getInstance();
             if (!this.forVscode && selectedConfig.cliOptions?.logFile && customTransport?.usingDefaultLogFile) {
                 CustomTransport.getInstance()?.replaceStream(customTransport.usingDefaultLogFile, selectedConfig.cliOptions.logFile);
-                try { fs.unlinkSync(customTransport.usingDefaultLogFile!); } catch (err) { /* ignore */ }
+                try {
+                    fs.unlinkSync(customTransport.usingDefaultLogFile!);
+                } catch (err) {
+                    /* ignore */
+                }
                 this.cliArgs.logFile = selectedConfig.cliOptions.logFile;
             }
 
             const configMsg = `Loaded configuration "${selectedConfig.name}"` + (args.json ? ` from ${args.json}` : "") + (this.forVscode ? " for VSCode" : " for CLI");
-            this.logger.info(configMsg, { source: 'DA' });
+            this.logger.info(configMsg, { source: "DA" });
             // selectedConfig.debugFlags = undefined as any; // TODO: Remove this line after testing normal flow
 
-            if (selectedConfig.liveWatch?.enabled) {
-                this.logger.warn("Live watch is not supported in CLI mode. Disabling live watch.");
-                delete (selectedConfig as any).liveWatch;
-            }
+            // if (selectedConfig.liveWatch?.enabled) {
+            //     this.logger.warn("Live watch is not supported in CLI mode. Disabling live watch.");
+            //     delete (selectedConfig as any).liveWatch;
+            // }
             if (selectedConfig.swoConfig?.enabled) {
                 this.logger.warn("SWO is not supported in CLI mode. Disabling SWO.");
                 delete (selectedConfig as any).swoConfig;
@@ -111,22 +133,25 @@ export class CLIConfigLoader {
         }
     }
 
-    private processConfigVars(strConfig: string): string {
-        const patterhn = /\$\{config:([^}]+)\}/g;
+    /** `${config:NAME}` from the settings file, in every string value of `config`. */
+    private processConfigVars(config: any): any {
+        const pattern = /\$\{config:([^}]+)\}/g;
         const adapter = getHostAdapter();
         const unmatched = new Set<string>();
-        const substitutedConfig = strConfig.replace(patterhn, (match, varName) => {
-            let value = adapter.getSetting("", varName, undefined);
-            if (value === undefined) {
-                unmatched.add(varName);
-                return match;
-            }
-            return value;
-        });
+        const substituted = mapConfigStrings(config, (str) =>
+            str.replace(pattern, (match, varName) => {
+                const value = adapter.getSetting("", varName, undefined);
+                if (value === undefined) {
+                    unmatched.add(varName);
+                    return match;
+                }
+                return value;
+            }),
+        );
         if (unmatched.size > 0) {
             this.logger.warn(`The following config variables were not found in settings and have no value: ${Array.from(unmatched).join(", ")}. They will not be substituted.`);
         }
-        return substitutedConfig;
+        return substituted;
     }
 
     private printConfigs(configurations: any[], args: ConfigLoaderArgs): void {
@@ -165,8 +190,9 @@ export class CLIConfigLoader {
             }
         }
         // See if we can do a glob match, but it has to match exactly one configuration to avoid ambiguity.
-        const pattern = "**" + args.config.replace(/^\**/, "").replace(/\**$/, "") + "**";
-        const globMatches = configurations.filter((c: any) => minimatch(c.name, pattern, { nocase: true, nonegate: true, nocomment: true }));
+        const options = { nocase: true, nonegate: true, nocomment: true };
+        const cName = "**" + args.config.replace(/^\**/, "").replace(/\**$/, "") + "**";
+        const globMatches = configurations.filter((c: any) => minimatch(c.name, cName, options));
         if (globMatches.length === 1) {
             selectedConfig = globMatches[0];
             this.logger.info(`Selected configuration with name "${selectedConfig.name}" from ${args.json} using glob pattern "${args.config}"`);
@@ -198,19 +224,29 @@ export class CLIConfigLoader {
     // references. For now, we'll keep it as two passes since it's simpler and meets our current needs, but we
     // can consider changing it in the future if we find that users want more flexibility in variable referencing.
     private processVarSubstitutions(args: ConfigLoaderArgs, config: any): any {
-        const builtins = Object.assign({}, args.builtins || CLIConfigLoader.gatherBuiltins());  // Make a copy.
+        const builtins = Object.assign({}, args.builtins || CLIConfigLoader.gatherBuiltins()); // Make a copy.
         // This is a special built-in variable that we want to make available for substitution because we allow that in rttConfig
         builtins.executable = config.executable ?? "";
         const fileName = args.json;
-        const jsonContent = JSON.stringify(config);
+        // In each string *value*, never in the config's JSON text. Substituting in the text applied the
+        // escape rules to JSON's own escapes -- a regex `\d+` or a path `C:\Users` is `\\d+` / `C:\\Users`
+        // there, came out as `\d` / `\U`, and failed to parse -- and pasted values containing `\` or `"`
+        // into the text unescaped. In a value nothing is an escape, as in VS Code.
         // built-ins go first as they may be referenced by envFile or other values we need
-        let substitutedContent = processVarSubstitution(jsonContent, builtins, '', (msg) => {
-            this.logger.warn(`In built-in variable substitution for ${fileName}: ${msg}`);
-        });
+        config = mapConfigStrings(config, (str) =>
+            processVarSubstitution(
+                str,
+                builtins,
+                "",
+                (msg) => {
+                    this.logger.warn(`In built-in variable substitution for ${fileName}: ${msg}`);
+                },
+                "none",
+            ),
+        );
         // If we have a settings file, we allow its values to be used in launch.json with ${config:VAR_NAME}
-        substitutedContent = this.processConfigVars(substitutedContent);
+        config = this.processConfigVars(config);
         try {
-            config = JSON.parse(substitutedContent) as ConfigurationArguments;
             config = substituteEnvVarsInConfig(config, (msg) => {
                 this.logger.warn(`In environment variable substitution for ${fileName}: ${msg}`);
             }) as any;
@@ -219,12 +255,14 @@ export class CLIConfigLoader {
             // of them might be intended to be substituted later by the debug adapter or by the user during
             // the debug session, but we want to warn about any that look like they should have been substituted
             // but weren't.
-            substitutedContent = JSON.stringify(config);
+            const substitutedContent = JSON.stringify(config);
             const varRegex = /\$\{[^\}]+\}/g;
             const unsubstitutedVars = substitutedContent.match(varRegex);
             if (unsubstitutedVars) {
                 const uniqueVars = Array.from(new Set(unsubstitutedVars));
-                this.logger.warn(`The following variables in configuration '${config.name}' from '${fileName}' were not substituted. This may indicate a mistake in the launch.json if these variables were intended to be substituted at this stage. If these variables are intended to be substituted later by the debug adapter or by the user during the debug session, then you can ignore this warning. Unsubstituted variables: ${uniqueVars.join(", ")}`);
+                this.logger.warn(
+                    `The following variables in configuration '${config.name}' from '${fileName}' were not substituted. This may indicate a mistake in the launch.json if these variables were intended to be substituted at this stage. If these variables are intended to be substituted later by the debug adapter or by the user during the debug session, then you can ignore this warning. Unsubstituted variables: ${uniqueVars.join(", ")}`,
+                );
             }
             return config;
         } catch (error) {
@@ -237,13 +275,13 @@ export class CLIConfigLoader {
         const builtins: { [key: string]: any } = {};
         // Populate built-in variables that can be used in launch.json. Only those that make sense
         // when no VSCode is involved. For example, ${workspaceFolder} is supported but ${file} is not since there is no file context.
-        builtins.userHome = (os.homedir() || "").replace(/\\/g, '/');
-        builtins.workspaceFolder = (rootDir || process.cwd()).replace(/\\/g, '/');
+        builtins.userHome = (os.homedir() || "").replace(/\\/g, "/");
+        builtins.workspaceFolder = (rootDir || process.cwd()).replace(/\\/g, "/");
         builtins.workspaceRoot = builtins.workspaceFolder;
         builtins.workspaceFolderBasename = path.basename(builtins.workspaceFolder);
-        builtins.cwd = (rootDir || process.cwd()).replace(/\\/g, '/');
-        builtins.pathSeparator = '/'; // path.sep; We always use '/' as most gnu tools don't work with backslashes even on Windows.
-        builtins["/"] = '/'; // Allow using ${/} as a platform-independent path separator in launch.json
+        builtins.cwd = (rootDir || process.cwd()).replace(/\\/g, "/");
+        builtins.pathSeparator = "/"; // path.sep; We always use '/' as most gnu tools don't work with backslashes even on Windows.
+        builtins["/"] = "/"; // Allow using ${/} as a platform-independent path separator in launch.json
         return builtins;
     }
 }
@@ -261,7 +299,7 @@ export class CliConfigProvider extends McuDebugConfigurationProviderBase {
     override async resolveDebugConfiguration(folder: string, _config: any): Promise<any> {
         let config = _config as ConfigurationArguments;
         // We already processed env vars and config vars in loadConfiguration, so we can skip that here.
-        const saveEnv = config.env
+        const saveEnv = config.env;
         const saveEnvFile = config.envFile;
         config.env = undefined;
         config.envFile = undefined;

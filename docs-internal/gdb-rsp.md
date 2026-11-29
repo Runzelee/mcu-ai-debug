@@ -1,27 +1,30 @@
 # GDB RSP Multiplexer in the Probe Agent — Design & Plan
 
-**Status:** Design agreed, and **its central premise is now confirmed on hardware** — OpenOCD answers
-a memory read in 0.5 ms on a connection that itself has a `c` outstanding (§7, `rsp-probe`). OpenOCD's
-tier is `Full`. **Phase 1 complete; Phase 2 complete bar item 11b** — `mux.rs` (core,
-sans-IO), `chunk.rs` (splitting and reassembly, sans-IO) and `channel.rs` (the threaded shell that
-owns the byte streams) are written and tested: 146 tests in `packages/mdbg/src/gdb_rsp/`.
-**Phase 3 item 13 (Rust half) done** — `StreamKind`/`StreamRole` and the `stream_id → {name, kind}`
-map on `ProxyServer`, classified at allocation; `handle_duplicate_stream` marks its stream
-`Secondary`. Item 13's wire fields (`packet_size`, mux listener port on `PortReserved`) are deferred
-until the TypeScript side consumes them — item 14 does not need them.
+**Status:** **Phases 1–3 are done bar item 11b**, and the mux is in the data path on the branch
+`rsp-mux`. The design's central premise is confirmed on hardware: OpenOCD answers a memory read in
+0.5 ms on a connection that itself has a `c` outstanding (§7, `rsp-probe`), so its tier is `Full`.
+356 Rust tests, 180 of them in `gdb_rsp/`.
 
-**Nothing is wired in yet.** The `gdb_rsp` module has no callers outside its own `pub mod` line, and
-nothing reads `stream_meta` except `handle_duplicate_stream` populating it. Runtime behaviour is
-unchanged, and **item 14 is the first change that can alter it** — worth its own branch.
+With no consumers attached the mux is a pass-through, and that is what item 15 is checking. It has
+held on hardware for session setup — a dual-core PSoC 6 under OpenOCD, mux on the controller only,
+the live-watch GDB left alone as `Secondary`, ~60–80 µs of added setup cost on the message-loop
+thread. What is untested there is the steady state: flash/load, stepping, pause, breakpoints.
 
-**Next: item 14**, which unlocks the **item 15 real-board pass-through test**. Item 11b is not on
-that path.
+Switches, both per session over `initialize` because one Agent serves many sessions:
+`debugFlags.rspTrace: "off" | "packets" | "all"` and `debugFlags.rspMux: false` (§4.7.3).
+`--rsp-trace` and `--no-rsp-mux` are that proxy's defaults, which a session overrides.
+
+**§8 is settled and Phase 4 is unblocked.** Every session — local and remote — now runs through the
+Agent, and `syncFiles` no longer copies anything for a local one (items 18 and 18a). Verified on
+hardware against **OpenOCD, pyOCD, ST-LINK and J-Link**.
+
+**Next:** finish item 15, then item 11b, then item 19.
 
 _Known unrelated flake:_ `proxy_helper::listeners::tests::two_specific_addresses_can_share_a_port`
 fails intermittently (port-binding race, pre-existing, untouched by this work) — don't read it as a
-regression. Revised 2026-09-20.
+regression. Revised 2026-09-21.
 
-**Goal:** make the Probe Agent (`mdbg proxy`) a **multiplexer on the GDB Remote Serial Protocol
+**Goal:** make the Probe Agent (`mcu-debug-agent proxy`) a **multiplexer on the GDB Remote Serial Protocol
 connection to the gdb-server**. GDB becomes one client on that connection; the Agent's own
 features — RTT, PC-sampling profiling, ETB/ETF drain, stack probing — become others. This puts
 target memory access next to the probe, in Rust, instead of at the far end of two hops driven by a
@@ -103,7 +106,7 @@ connection to the gdb-server's gdb port. GDB is a client of the Agent's multiple
 second connection to the server.
 
 ```text
-Engineer Machine                      Probe Host (mdbg proxy = Probe Agent)
+Engineer Machine                      Probe Host (mcu-debug-agent proxy = Probe Agent)
 ┌──────────────┐                      ┌────────────────────────────────────────────────────┐
 │ GDB (main)   │─ local port ─┐       │  ProxyServer (one per session)                     │
 │ GDB (live)   │─ local port ─┤       │                                                    │
@@ -216,7 +219,7 @@ say.
 
 ### Both remaining cells closed by `rsp-probe` on hardware
 
-Run against the live OpenOCD (`mdbg rsp-probe --port 2009 -v`). The two questions no GDB session can
+Run against the live OpenOCD (`mcu-debug-agent rsp-probe --port 2009 -v`). The two questions no GDB session can
 reach are now answered, and they are the two the design actually depended on:
 
 | Row                                                          | Result                                 |
@@ -288,7 +291,27 @@ We are interleaving, so the invariant must be stated precisely rather than as a 
 2. **GDB's traffic has strict priority** in the send queue. One of our packets is sent only when
    doing so cannot delay a GDB packet already queued. GDB never waits on us except where the
    protocol itself serialises (one reply at a time on the wire).
-3. **`\x03` bypasses everything.** It is not a packet; it is forwarded the instant it arrives.
+3. **`\x03` is forwarded in order, like every other byte — it does not jump the queue.** It is not a
+   framed packet, so it creates no pending entry and expects no reply; but we are a byte forwarder,
+   and a byte cannot overtake bytes already queued ahead of it. An earlier draft of this list claimed
+   it "bypasses everything", which contradicted invariant 1 one line above.
+   It is also **not inert**: it elicits a stop reply, so it is a transaction and has to be modelled as
+   one. The subtlety is that the stop reply it provokes is _the same_ stop reply that completes the
+   resume already outstanding — there is only ever one — so giving the interrupt its own pending entry
+   means deciding which entry that reply retires. That is why it has none today.
+
+    **What we owe our own consumers on an interrupt is a notification, not a policy — and what they do
+    with it is TBD, per consumer.** An earlier draft of this list had the mux close its injection gate
+    on `\x03`; that was too clever. A consumer's memory read is the same kind of traffic GDB itself is
+    about to do, and live watch demonstrates it today: it has reads in flight behind a ctrl-C on every
+    pause, across a second connection, with nothing observed to fail. A trace consumer draining an ETB
+    FIFO might want one last pass, or might want to stop at once; only it knows. So the mux publishes
+    "an interrupt is pending" and each consumer decides, which is the §4.8 division of
+    responsibilities. The number to decide against: the servers are strictly serial (§4.2.1), so any
+    request of ours still outstanding is SWD time the server spends before it even looks at the
+    `\x03`, so continuing to inject costs measurable latency on the user's pause. `StateTracker`
+    already records `interrupt_pending`; **nothing consults or publishes it yet** — item 15b.
+
 4. **We never emit a packet that mutates connection-scoped state GDB depends on.** See §3.10 —
    this was merely advisable with a second connection; on a shared socket it is the difference
    between working and corrupting the user's debug session.
@@ -351,6 +374,134 @@ Each of these kills an otherwise-reasonable implementation.
     The practical consequence of the per-core half is that **the mux's `TargetState` is a property
     of the core, shared by all consumers and all GDB clients on it** — one state machine per mux,
     not one per attached client (§4.7).
+
+### 3.11 GDB going away is only sometimes visible on the wire
+
+Settled from `gdb/remote.c`, because it decides whether the mux can notice this itself or has to be
+told. GDB has **two** ways to leave, and only one of them says so:
+
+| GDB command  | On the wire                     | Source                                       |
+| ------------ | ------------------------------- | -------------------------------------------- |
+| `detach`     | `D`, answered `OK`              | `remote_detach_1`, `remote.c:6428`           |
+| `disconnect` | **nothing** — socket close only | `remote_target::disconnect`, `remote.c:6626` |
+
+The comment directly above `disconnect` is explicit: _"Same as remote_detach, but don't send the `D`
+packet; just disconnect."_ OpenOCD handles both ends of this — `case 'D'` → `gdb_detach()`, plus a
+`connection_closed_handler` for the silent case (`gdb_server.c:3746`, `:1138`).
+
+Four consequences for the mux:
+
+1. **`D` is a free, reliable signal** for the clean case, and it is the mux's cue to reset the GDB
+   side: drop GDB's pending entries, reset ack mode, re-learn caps on the next `qSupported`. Our own
+   pending requests survive it — they are still legitimate.
+2. **`disconnect` gives the mux nothing at all**, by design. The socket that closes is GDB's, and it
+   terminates on the _client_ side; the Agent's socket to the gdb-server is untouched. So this case
+   cannot be detected in-band at any level of cleverness.
+3. Therefore the backstop is **`qSupported` from the GDB side means a new GDB**, whatever happened
+   before. It is self-synchronising: it needs no notification, no cooperation from a detach the
+   server may mishandle, and no clean shutdown — which matters, because teardown is exactly when the
+   debug adapter is most likely to be killed mid-flight.
+4. **But the transport can simply tell us, and that is the better primary signal.** GDB's socket
+   closes on the _client_ side, where the client sees it plainly — it just had no way to say so. The
+   funnel had no client→server stream close at all: `serial.close` exists because serial ports outlive
+   sessions, while streams were assumed to live exactly as long as the session. That assumption is
+   what was wrong. A stream's **consumer** comes and goes within a session — GDB reconnecting, an SWO
+   viewer opened and closed, the live-watch GDB going away — and nothing told the Agent. So this was
+   not an RSP problem at all, and fixing it there would have been fixing it in the wrong place. **Done
+   as item 15c**: `CloseStream` on the funnel, and `stop_rsp_mux` calls `gdb_disconnected()` when it is
+   the client that left. The in-band signals above stay useful as backstops for the case the transport
+   cannot see: a GDB that detaches without its socket closing.
+
+**The mux must never delay or swallow a `D`.** Refusing a detach leaves the firmware in whatever
+state the halt left it, which is a real cost to the user and the thing several upstream detach fixes
+(OpenOCD, and a SEGGER fix for J-Link) were about. GDB's frames are forwarded unconditionally in
+`on_gdb_bytes` — never gated by pipelining depth or by the server tier, which apply only to packets
+_we_ inject — so this holds by construction and is worth a test that says so.
+
+A GDB **reconnect** on a connection that already negotiated `QStartNoAckMode` is a separate hazard
+and not one the mux creates: the server stays in no-ack mode on that socket for ever, while a fresh
+GDB expects acks. The mux cannot fix it — it cannot put the server back — but it is the only thing
+positioned to _notice_ it, so it should say so in the log and the trace rather than leave GDB
+retransmitting into silence.
+
+### 3.12 GDB arriving needs a target that stays halted for the whole handshake
+
+Diagnosed from a real failure: a second GDB connecting a few hundred ms after the first got `E0E`
+(EFAULT) to its `g` packet and aborted `target-select`. Worth writing down because the obvious reading
+— "a race, so fix the timing" — is wrong, and the correct reading changes what is possible.
+
+**Registers are the only thing that needs a halt, and they are the only thing GDB insists on at
+connect.** `armv7m_get_core_reg` (`src/target/armv7m.c:250`) returns `ERROR_TARGET_NOT_HALTED`
+outright when `target->state != TARGET_HALTED`, while memory goes through the MEM-AP with no such gate
+(§4.2.1 — 0.5 ms with a `c` outstanding). GDB's connect sequence reads registers unconditionally.
+
+| Target state across the handshake  | `?` reply                                             | `g`   | Connect |
+| ---------------------------------- | ----------------------------------------------------- | ----- | ------- |
+| Halted throughout                  | a true stop reply (`T02`/`T05`)                       | works | ✓       |
+| **Running throughout**             | still a stop reply — a lie (`T00`, or a stale reason) | `E0E` | ✗       |
+| Halted, then resumed mid-handshake | likewise a lie                                        | `E0E` | ✗       |
+
+Rows two and three fail identically, so the requirement is not "avoid the in-between" — it is **halted
+for the entire duration of the handshake**.
+
+**The rule the server breaks is `?`'s contract.** The manual: _"This is sent when connection is first
+established to query the reason the target halted. The reply is the same as for step and continue."_ A
+stop reply asserts the target is stopped, and **all-stop mode has no way to say "running"** — that is
+the mode's premise. OpenOCD answers `T00`, which its own source flags as impossible:
+`case DBG_REASON_NOTHALTED: return 0x0; /* no signal... shouldn't happen */`. With one connection it
+_is_ impossible; with two, connection 1 resumes the target underneath connection 2, and §4.7's missing
+resume notification means nothing can tell connection 2 that its world-view is stale. **GDB is the
+victim of exactly the limitation that keeps our mux on the controller connection.**
+
+**`set remote interrupt-on-connect off` is not the exemption it appears to be.** It defaults to off
+(`gdb/remote.c:2101`) and only stops _GDB_ sending `\x03`. Something must still halt the target or the
+connect fails, and in practice that something is the `gdb-attach` event handler: a passing session
+shows `gdb-attach`, then `halted due to debug-request`, then a clean handshake. OpenOCD's
+second-GDB scheme works **because** it halts; the guidance moved the rudeness from GDB into Tcl rather
+than removing it.
+
+**So a genuinely non-intrusive attach needs one of two things**, neither of which is a timing fix:
+
+1. **Non-stop mode**, where `?` answers `OK` if all threads are running and GDB does not read registers
+   for a running thread. That reply exists precisely for this case. OpenOCD declines non-stop; pyOCD
+   advertises it (item 17c), which makes pyOCD the only server in §7 that might manage a true
+   never-halt attach.
+2. **No GDB in the path** — the Agent reading memory over the MEM-AP, which needs no handshake, no
+   registers and no halt (item 20a).
+
+**Consequence for the always-running use cases** (motor control being the one that prompted this): the
+ordering fix below helps live watch at session start, where the target is halted anyway, and cannot
+help here at all. This applies to the **primary** GDB as much as a secondary. Note also that 20a alone
+is not sufficient for a session that must _never_ halt, because 20a still presumes a controller GDB
+that attached — and attaching halted it. A never-halt monitoring session means no GDB at all, which is
+a larger feature than this design covers.
+
+### 3.13 The interrupt, audited against the manual
+
+Checked line by line against
+[E.9 Interrupts](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Interrupts.html) — the
+authoritative text, not the archived copy that turns up first in a search, which predates half of
+this. Only the all-stop column matters; we do not run non-stop (§4.7). Every row holds today, and the
+two that hold only by accident of structure now have tests.
+
+| What the manual says                                                                                                                            | What we do                                                                                                                                                                                                                                                                                                                             |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `\x03` is "the single byte `0x03` without any of the usual packet overhead"                                                                     | `FrameKind::Interrupt`, one byte, forwarded verbatim. **No pending entry** — it is not a packet, so there is nothing to match or time out                                                                                                                                                                                              |
+| "When a `0x03` byte is transmitted as part of a packet, it is … packet data and does _not_ represent an interrupt" — e.g. inside an `X` payload | Holds structurally: `0x03` is only examined as the _first_ byte of the buffer, and once a `$` is seen the scan runs to the terminating `#`. Now pinned by a test                                                                                                                                                                       |
+| "Stubs are not required to recognize these interrupt mechanisms"                                                                                | Nothing of ours waits for a reply to one. Had we given it a pending entry, a stub that ignores `\x03` would have left it outstanding for ever                                                                                                                                                                                          |
+| A successful stub "should send one of the stop reply packets"                                                                                   | In all-stop that reply also answers GDB's outstanding resume, so it matches that entry rather than arriving unattributed. If none is outstanding it is unmatched and forwarded to GDB, with the state observed either way (§4.1)                                                                                                       |
+| "Interrupts received while the program is stopped are **queued** and the program will be interrupted when it is resumed next time"              | `interrupt_pending` now **survives a resume**. It used to be cleared, which described the following run as open-ended when it was about to stop at once. Any halt clears it, so it cannot stick                                                                                                                                        |
+| In non-stop GDB sends `vCtrlC` instead                                                                                                          | Not modelled, deliberately, and `classify_client` says so at the spot where it would go. It is a packet, so if one ever arrives it is classified `ORDINARY` (`OK`/`E nn`) — accidentally the right shape                                                                                                                               |
+| `BREAK`, or `BREAK` then `g`, selectable with `interrupt-sequence`; over TCP the telnet `BREAK` sequence                                        | Forwarded byte for byte, because unrecognised bytes between frames are `FrameKind::Garbage` and **garbage is still forwarded**. So a user who sets `interrupt-sequence break` is not broken by us — but the trace calls those bytes garbage, which would mislead anyone reading it. Cosmetic; worth a special case if it ever comes up |
+
+**The one rule that matters beyond forwarding.** A queued interrupt fires on the _next_ resume,
+whoever issues it. If the Agent could resume the target, a `\x03` that GDB sent and gave up on would
+halt the target under our resume, and GDB would receive a stop reply for a run it never started.
+§4.5 forbids us from sending any resume, so this cannot happen — but it is a second, independent
+reason for that rule, and a reason it must not be relaxed for "just a single step".
+
+Multiple `\x03`s need no handling at all: each is implementation-defined, extras are queued, and we
+count none of them. This was checked because it looked like it might need bookkeeping; it does not.
 
 ---
 
@@ -619,6 +770,12 @@ rule there is no second stream to mux.
 
 One mux per core still follows, because there is one controller per core.
 
+**Superseded for the case that motivated it.** Live watch is to become one of the Agent's own
+consumers — memory reads and writes on the controller connection — rather than a second GDB (item
+20a). That delivers everything the list below promises, with no per-client virtualisation at all,
+because there is no second GDB left to virtualise. The maximal mux is therefore only interesting if
+someone wants a genuine **second user GDB**, which nobody has asked for. Kept for the record:
+
 The maximal version — all GDB clients _and_ all our consumers on a single server socket per core —
 has grown more attractive in light of §2:
 
@@ -626,6 +783,7 @@ has grown more attractive in light of §2:
 - It would **remove the need for `CDLiveWatchSetup` entirely** — no `-gdb-max-connections` bump, no
   Tcl helper the user has to load before `init`, and no equivalent to invent for every other
   server.
+- **It would stop a second connection wiping the first one's breakpoints — see §4.7.4.**
 - It would let the mux _give_ a secondary the run/stop state no server can send it (see above: RSP has
   no resume notification, so this is not a server shortcoming to wait out). That is a capability the
   current architecture cannot provide at all.
@@ -635,6 +793,133 @@ half): separate `qSupported` negotiation, separate ack mode, separate `Hg`, sepa
 windows, and an ownership policy for `Z`/`z` — which is per-core state that two GDBs would both
 believe they own. That last one is the hard part and is not a small design. Out of scope here;
 recorded in §12 q4, and the Phase-2 FIFO should be written so as not to preclude it.
+
+### 4.7.4 A second GDB connection wipes breakpoints and watchpoints (OpenOCD)
+
+`gdb_new_connection()` (`src/server/gdb_server.c:1023`) calls, unconditionally:
+
+```c
+breakpoint_remove_all(target);
+watchpoint_remove_all(target);
+```
+
+It is registered as `.new_connection_handler` (`:3934`), so it runs for **every** connection, and
+`gdb_actual_connections++` happens _after_ these lines — there is not even a latent guard. The removal
+reaches the hardware rather than just OpenOCD's bookkeeping: `breakpoint_remove_all` →
+`breakpoint_remove_all_internal` → `breakpoint_free` → `target_remove_breakpoint`
+(`src/target/breakpoints.c:295`). On an SMP group it hits every target in the group.
+
+**It dates from 2008** — `a71ca65c5`, "Clear all dangling breakpoints upon GDB connection". Commit
+`e5888bda3` (Aug 2025) only renamed the calls from `breakpoint_clear_target`; the old function was
+line-for-line the same logic through the same `breakpoint_remove_all_internal`. (Its watchpoint half
+did change behaviour for SMP groups, per that commit's own message.)
+
+The consequence worth planning around: **no OpenOCD version is free of this**, so the decade-old
+builds still shipping in some distributions behave exactly like master. There is nothing to backport
+and nothing to wait for, which means a workaround has to exist on our side regardless — as one has,
+in the debug adapter, for years.
+
+**How much it hurts depends on GDB's insertion mode, and the default mostly saves us.**
+`set breakpoint always-inserted` defaults to **off**: _"breakpoints are inserted only when execution
+continues, and removed when execution stops"_ (`gdb/breakpoint.c`, the setting's own help text). So:
+
+| When the second connection arrives             | Effect                                                                                                                                  |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Target **halted** (our normal live-watch flow) | Near-no-op — GDB had already removed them at the last stop, and re-inserts on the next continue                                         |
+| Target **running**                             | **Breakpoints yanked out of hardware; GDB is never told.** The target runs past them until the next stop→continue cycle re-inserts them |
+| `always-inserted on`                           | Gone until the user deletes and recreates them                                                                                          |
+
+Watchpoints are the larger exposure: they are typically set once and left, so nothing re-inserts them
+on the next resume the way breakpoints get re-inserted.
+
+Two things follow:
+
+1. **The cleanup is in the wrong place, and guarding it on the connection count would not fix it.**
+   The comment justifies the removal as cleaning up after _"a previous GDB session [that] could leave
+   dangling breakpoints if e.g. communication timed out"_ — but that is a **detach** obligation, and
+   `gdb_connection_closed()` (`:1140`) does no breakpoint or watchpoint cleanup at all. Doing it on
+   connect instead breaks the one operation that must never disturb target state: **an attach.** That
+   is why debuggers attach first and only then reset, which is what re-establishes breakpoints for a
+   launch-type session; an attach-type session attaches and goes, and must find the target as it left
+   it. A `gdb_actual_connections == 0` guard would still wipe on the first connection, so it would
+   still break attach — it would only narrow the damage. The fix belongs in the close path.
+2. **It is an argument for the maximal mux (§12 q4) that has nothing to do with performance.** One
+   connection means `gdb_new_connection` runs once, so no arrival of a live-watch or second user GDB
+   can disturb target state at all. Every other server in §7 needs checking for the same pattern.
+
+**Decision recorded:** once §7's matrix is filled, **live watch moves onto the controller session** for
+every server that supports it — no second GDB connection, so none of this applies. A mixed fleet, if
+one turns up, is a bridge to cross then. Note also that OpenOCD's own documentation describes the
+second-GDB-connection method for inspecting memory, which is where our live-watch design came from;
+that makes the wipe-on-connect a documented approach undermined by its own implementation.
+
+**Adapter-side, meanwhile:** connect the live-watch GDB **immediately after the primary's connection
+succeeds, and before doing anything else with the primary.** Not tied to `InitializedEvent` or
+`configurationDone` — those are driven by VS Code, which sets breakpoints and can resume in between, so
+they leave both the §4.7.4 breakpoint window and the §3.12 halt window open.
+
+Anchoring on the primary's success closes both by **causation rather than timing**: the primary's own
+connect read registers, which _proves_ the target was halted at that instant (§3.12), and the only
+thing that would resume it is the primary work we have not started yet. It also means the second
+attach's `gdb-attach` halt is a no-op, so nothing is halted rudely.
+
+Two refinements belong in it. **Spawn the live GDB process early but let it attach late** — the process
+launch is the slow part and touches nothing, so it can overlap the primary's connect while only the
+attach waits for the halted window; otherwise session start pays the whole cost serially. And **a
+live-watch failure must not fail the session** — it is an optional feature, and moving it onto the
+critical path turns an unguarded failure from cosmetic into fatal. The same ordering has to hold on the
+restart/re-attach path. Tracked as a debug-adapter sequencing fix, separate from this design.
+
+### 4.7.5 One local connection, one server connection
+
+**The Agent mirrors the gdb-server rather than improving on it.** Each local consumer gets its own
+connection to the server — which is what `duplicateStream` is for — and if the server refuses the
+second one, so do we. No local fan-out of one server connection to several consumers.
+
+**Scope: streams that _are_ a gdb-server port.** `gdbPort`, `swoPort`, `tclPort`, `telnetPort`. It says
+nothing about services the Agent provides itself: once RTT is ours (item 20) we set its policy, which
+has nothing to do with any gdb-server's. Note also that RTT is **bidirectional** — down channels take
+host input — so it was never a candidate for "safe to fan out" reasoning in the first place. SWO is the
+only genuinely unidirectional one, and for it mirroring the server is fine; if real demand for several
+viewers ever appears, fan-out can be added _on top_ without disturbing this rule.
+
+This is a correctness position, not a purity one. A fan-out would silently share **per-connection
+state** between consumers: one `qSupported` negotiation, one ack mode, one `Hg`, one `Z`/`z` table
+seen by two clients that each believe they own it (§3.10). That is precisely the corruption the
+maximal mux would have to do real work to avoid, arrived at by accident instead. And it would hide a
+server's limits at the moment they matter: **probe-rs allows only one GDB connection.** A user whose
+live watch quietly misbehaves is worse off than one told it is unavailable, and the same reasoning
+retired the RSP-port probe in §4.6 — do not do things to a server it cannot distinguish from a real
+client, and do not pretend on a server's behalf.
+
+It also settles a question the transport gap raises (item 15c): with 1:1 there is exactly **one
+consumer per stream**, so "my consumer went away" is unambiguous. A fan-out would have forced a
+distinction between "one of several closed" and "the last one closed".
+
+**Expect no `ECONNREFUSED`, and make the refusal attributable anyway.** OpenOCD at its connection
+limit `accept()`s and immediately `close()`s, logging _"rejected '%s' connection, no more connections
+allowed"_ (`src/server/server.c:560`). That is not sloppiness — a server cannot close its _listening_
+socket while it is still serving other clients, so accept-then-close is the only refusal available to
+it. So `wait_and_connect_sync` succeeds, the client is told `StreamStatus: Connected`, and the refusal
+arrives moments later as a bare `StreamClosed` with no stated cause. RSP is client-speaks-first, so a
+legitimate new connection is silent too and timing alone cannot separate them. Clients do learn this
+quickly by experiment, so this is a clarity improvement rather than a defect: **a stream that closes
+before carrying a single byte in either direction is a failed open, not a close**, reported against
+the request that created it.
+
+**Where discovery-by-attempt was not acceptable: probe-rs used to crash rather than refuse a second
+connection**, so "try it and see" cost the whole session. **Re-measured on a current version (2026-09):
+it now refuses cleanly and the first GDB session carries on** -- though it says nothing on its own
+stdio about having refused, so the only evidence is on our side. That makes discovery-by-attempt
+survivable there, but the limit is still better **declared per server** than probed: probe-rs errors
+and panics readily on anything slightly unexpected, and its gdb-server is a side project rather than
+its supported interface. §7's matrix has the row.
+
+**The consequence to accept deliberately:** on a strictly single-connection server, honest 1:1 means
+live watch is _unavailable_ rather than quietly degraded. That makes item 20a — live watch as an Agent
+consumer on the controller connection — the only route to it there, rather than an optimisation of a
+path that already works. It stays low priority for OpenOCD and J-Link; it is the whole story for
+probe-rs.
 
 ### 4.7.1 Chunking belongs in the Agent, not in the clients
 
@@ -767,7 +1052,7 @@ traffic exactly. The interleaving of `AGT>SRV` against an outstanding `GDB>SRV` 
 that cannot be seen any other way, and it is where §4.1's subtleties live.
 
 ```text
-# mdbg RSP trace  stream=gdbPort  level=All
+# mcu-debug-agent RSP trace  stream=gdbPort  level=All
       0.076  GDB>SRV  $qSupported:multiprocess+;swbreak+#f7
       3.891  SRV>GDB  $PacketSize=4000;QStartNoAckMode+;vContSupported+#02
      11.498  GDB>SRV  $vCont;c#a8
@@ -812,6 +1097,28 @@ ever wanted, are command-line flags.
 
 > **Editing note:** `debugFlags` is declared in `packages/mcu-debug/manifest-src/definitions.js`.
 > `package.json` is **generated** from it — editing the manifest directly is lost on the next build.
+
+**Built, and per session, which is the only thing that can work.** `debugFlags.rspTrace` and
+`debugFlags.rspMux` travel on `initialize` as `SessionDebugFlags` — per connection, therefore per
+session. This is not a preference: **a proxy is a shared daemon serving several sessions and clients
+at once**, so a process-wide switch cannot express "trace _this_ session". Turning tracing on would
+trace everybody's, and turning the mux off would take it out of the path for someone else's session
+mid-debug.
+
+`--rsp-trace` and `--no-rsp-mux` remain as that proxy's **defaults**, for a dev daemon you want set
+one way throughout; a session's own value overrides them. Only the two flags the Agent can act on are
+on the wire — the client maps them across rather than forwarding `debugFlags` wholesale, which keeps
+the protocol in snake_case and out of the launch schema's business.
+
+One consequence worth recording: these flags must **not** count towards the extension's `anyFlags`,
+which means "print my own debug output". Without the exclusion (`AGENT_DEBUG_FLAGS` in
+`servers/common.ts`, applied in `gdb-session.ts` and `cli/main.ts`), `rspMux: true` would silently
+switch on every GDB/MI trace in the Debug Console — and the two would behave differently from each
+other purely because one happens to be a string.
+
+One file per muxed stream, named `rsp-trace-<stream>-<pid>-<n>.txt` in the proxy's log directory. The
+`<n>` is not decoration: one proxy serves many sessions and stream ids restart at 3 in each, so pid
+and name alone would have two concurrent sessions interleaving into one file.
 
 ### 4.8 How mux clients must behave
 
@@ -1007,20 +1314,20 @@ either way.
 
 ## 6. Module layout
 
-New directory `packages/mdbg/src/gdb_rsp/` — crate-level, **not** under `proxy_helper`, because
+New directory `packages/mcu-debug-agent/src/gdb_rsp/` — crate-level, **not** under `proxy_helper`, because
 §8 requires it to be reachable from more than one entry point.
 `proxy_helper/proxy_server/gdb_rsp.rs` shrinks to the glue that wires a mux into `ProxyServer`.
 
-| File                  | Contents                                                                                                                                                          |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `gdb_rsp/mod.rs`      | Public surface: `RspMux`, `RspSource`, `ConsumerId`, `RspError`, `TargetState`, `RspCaps`.                                                                        |
-| `gdb_rsp/frame.rs`    | `PacketCodec`: incremental byte stream → `Frame`. Escaping, RLE decode, checksum verify, ack-mode switch, `\x03` passthrough, `%` notifications. Pure, no I/O.    |
-| `gdb_rsp/packet.rs`   | Builders/parsers for what we care about: `m`/`M`/`x`/`X`, `?`, `qSupported`, `QNonStop`, `QStartNoAckMode`, `vCont`, stop replies. Hex and binary-escape helpers. |
-| `gdb_rsp/caps.rs`     | `RspCaps` — parsed `qSupported` reply, plus the per-server-type capability tier (§7).                                                                             |
-| `gdb_rsp/state.rs`    | `TargetState` + the transition table driven by observed resume packets and stop replies.                                                                          |
-| `gdb_rsp/mux.rs`      | `RspMux`: owns the socket, reader + writer threads, send queue, pending FIFO, ack accounting, the send gate, the forbidden-packet choke point.                    |
-| `gdb_rsp/consumer.rs` | Consumer registration (`attach`/`detach`, id-keyed, copied in shape from `serial/port.rs`), the `read_memory`/`write_memory` API, one-shot reply plumbing.        |
-| `gdb_rsp/tests/`      | Codec and state unit tests; mock-stub integration tests; recorded-transcript fixtures.                                                                            |
+| File                  | Contents                                                                                                                                                                                                                                                                                   |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `gdb_rsp/mod.rs`      | Public surface: `RspMux`, `RspSource`, `ConsumerId`, `RspError`, `TargetState`, `RspCaps`.                                                                                                                                                                                                 |
+| `gdb_rsp/frame.rs`    | `PacketCodec`: incremental byte stream → `Frame`. Escaping, RLE decode, checksum verify, ack-mode switch, `\x03` passthrough, `%` notifications. Pure, no I/O.                                                                                                                             |
+| `gdb_rsp/packet.rs`   | Builders/parsers for what we care about: `m`/`M`/`x`/`X`, `?`, `qSupported`, `QNonStop`, `QStartNoAckMode`, `vCont`, stop replies. Hex and binary-escape helpers.                                                                                                                          |
+| `gdb_rsp/caps.rs`     | `RspCaps` — parsed `qSupported` reply, plus the per-server-type capability tier (§7).                                                                                                                                                                                                      |
+| `gdb_rsp/state.rs`    | `TargetState` + the transition table driven by observed resume packets and stop replies.                                                                                                                                                                                                   |
+| `gdb_rsp/mux.rs`      | `RspMux`: owns the socket, reader + writer threads, send queue, pending FIFO, ack accounting, the send gate, the forbidden-packet choke point.                                                                                                                                             |
+| `gdb_rsp/consumer.rs` | The `read_memory`/`write_memory` API its clients use, over `chunk.rs`. **No `attach`/`detach`** — see §4.7.2; this row originally proposed registration copied from `serial/port.rs`, which was wrong, because a serial port outlives the sessions that use it and these consumers do not. |
+| `gdb_rsp/tests/`      | Codec and state unit tests; mock-stub integration tests; recorded-transcript fixtures.                                                                                                                                                                                                     |
 
 ### Frame type — the API detail that enforces invariant 5
 
@@ -1097,18 +1404,18 @@ BMP does not meet.
 
 **For the record, this is a hardware-availability decision, not an architectural one.** `MuxCore` is
 sans-IO on _both_ sides — its server side is a byte sink and source just as its GDB side is — and
-`mdbg` already contains a complete serial stack (`serial/port.rs`, reader thread, ring buffer). A BMP
+`mcu-debug-agent` already contains a complete serial stack (`serial/port.rs`, reader thread, ring buffer). A BMP
 bridge would therefore be: the Agent opens the CDC-ACM device, presents a TCP listener to GDB, and
 runs the mux in between. That is a small piece of work, and it is the _only_ route by which BMP could
 ever be remoted, so the architecture is the enabler rather than the obstacle. It is unstaffed because
 nobody has donated a probe to test against, not because it does not fit.
 
-### Filling the matrix: `mdbg rsp-probe`
+### Filling the matrix: `mcu-debug-agent rsp-probe`
 
 ```sh
-mdbg rsp-probe --port 3333            # OpenOCD; J-Link 2331, etc.
-mdbg rsp-probe --port 3333 -v         # log every packet both ways
-mdbg rsp-probe --port 3333 --no-resume  # leave the target alone (skips the key test)
+mcu-debug-agent rsp-probe --port 3333            # OpenOCD; J-Link 2331, etc.
+mcu-debug-agent rsp-probe --port 3333 -v         # log every packet both ways
+mcu-debug-agent rsp-probe --port 3333 --no-resume  # leave the target alone (skips the key test)
 ```
 
 Run it against a live gdb port with **no GDB attached**, or as a second client where the
@@ -1143,29 +1450,72 @@ does the asking. OpenOCD's column came from
 reading `gdb_server.c` (§4.2.1) — where a server ships source, read it; it is faster and far more
 definite than probing.
 
-| Question                                                  | Why it matters                                                               | OpenOCD                                                                               | J-Link | pyOCD | ST-LINK | probe-rs | QEMU |
-| --------------------------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | ------ | ----- | ------- | -------- | ---- |
-| Answers `m`/`x` while the target **runs**?                | The premise the design rests on.                                             | **Yes** — 66 reads observed (§2 A)                                                    | ?      | ?     | ?       | ?        | ?    |
-| …on a connection that **itself** has the `c` outstanding? | The narrower form the mux needs.                                             | **Yes — 0.5 ms**, `rsp-probe` on hardware; chain also traced to `mem_ap_read_buf`     | ?      | ?     | ?       | ?        | ?    |
-| Tolerates `depth = 2` in no-ack mode?                     | Sets the pipelining rule.                                                    | **Yes** — both replies arrived (`rsp-probe`); warns and recovers in ack mode (§4.2.1) | ?      | ?     | ?       | ?        | ?    |
-| `PacketSize`? Advertises `binary-upload+`?                | Bounds chunking; picks `x` over `m`.                                         | **16384**; **no `binary-upload`** — no `x` packet at all                              | ?      | ?     | ?       | ?        | ?    |
-| Advertises `QNonStop+`, and honours it?                   | Confirms it is as irrelevant as §2 assumes.                                  | **no** — not advertised                                                               | ?      | ?     | ?       | ?        | ?    |
-| `QStartNoAckMode` honoured after advertising it?          | The codec must switch at the right byte (§4.3).                              | **Yes**                                                                               | ?      | ?     | ?       | ?        | ?    |
-| Connection limit — default, and per core?                 | Whether the maximal mux (§4.7) removes a real burden elsewhere or only here. | **`-gdb-max-connections`, per target, default 1**                                     | ?      | ?     | ?       | ?        | ?    |
-| Is a **secondary** told about a halt it did not cause?    | Whether a non-controller connection could host a mux (§4.7).                 | **No** — 0 packets across 4 breakpoint halts (§2 B)                                   | ?      | ?     | ?       | ?        | ?    |
-| Is a resume issued on **conn2** answered on conn2?        | Behavioural vs positional. No GDB session can produce this.                  | **Yes** — `T02thread:1;` (`rsp-probe`). **Behavioural, confirmed**                    | ?      | ?     | ?       | ?        | ?    |
-| **Tier (§7)**                                             |                                                                              | **`Full`**                                                                            | ?      | ?     | ?       | ?        | ?    |
+| Question                                                  | Why it matters                                                               | OpenOCD                                                                               | J-Link                      | pyOCD                               | ST-LINK                     | probe-rs          | QEMU |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | --------------------------- | ----------------------------------- | --------------------------- | ----------------- | ---- |
+| Answers `m`/`x` while the target **runs**?                | The premise the design rests on.                                             | **Yes** — 66 reads observed (§2 A)                                                    | ?                           | ?                                   | ?                           | ?                 | ?    |
+| …on a connection that **itself** has the `c` outstanding? | The narrower form the mux needs.                                             | **Yes — 0.5 ms**, `rsp-probe` on hardware; chain also traced to `mem_ap_read_buf`     | **Yes** — 70 s of Agent RTT | **No — queues until the next halt** | **Yes** — 70 s of Agent RTT | ?                 | ?    |
+| Tolerates `depth = 2` in no-ack mode?                     | Sets the pipelining rule.                                                    | **Yes** — both replies arrived (`rsp-probe`); warns and recovers in ack mode (§4.2.1) | ?                           | ?                                   | ?                           | ?                 | ?    |
+| `PacketSize`? Advertises `binary-upload+`?                | Bounds chunking; picks `x` over `m`.                                         | **16384**; **no `binary-upload`** — no `x` packet at all                              | ?                           | ?                                   | ?                           | ?                 | ?    |
+| Advertises `QNonStop+`, and honours it?                   | Confirms it is as irrelevant as §2 assumes.                                  | **no** — not advertised                                                               | ?                           | ?                                   | ?                           | ?                 | ?    |
+| `QStartNoAckMode` honoured after advertising it?          | The codec must switch at the right byte (§4.3).                              | **Yes**                                                                               | ?                           | ?                                   | ?                           | ?                 | ?    |
+| Connection limit — default, and per core?                 | Whether the maximal mux (§4.7) removes a real burden elsewhere or only here. | **`-gdb-max-connections`, per target, default 1**                                     | ?                           | ?                                   | ?                           | ?                 | ?    |
+| Is a **secondary** told about a halt it did not cause?    | Whether a non-controller connection could host a mux (§4.7).                 | **No** — 0 packets across 4 breakpoint halts (§2 B)                                   | ?                           | ?                                   | ?                           | ?                 | ?    |
+| Is a resume issued on **conn2** answered on conn2?        | Behavioural vs positional. No GDB session can produce this.                  | **Yes** — `T02thread:1;` (`rsp-probe`). **Behavioural, confirmed**                    | ?                           | ?                                   | ?                           | ?                 | ?    |
+| **Tier (§7)**                                             |                                                                              | **`Full`**                                                                            | **`Full`**                  | **`HaltedOnly`**                    | **`Full`**                  | **`Full`** (slow) | ?    |
 
-**`ServerTier::Unknown` currently gates as `HaltedOnly`, and that default is provisional.** It is
-the conservative reading for a server we know nothing about, and it is what `caps.rs` ships with.
-But once five or so servers have been measured, the right default is whatever turns out to be
-_common_ — if nearly all of them answer while running, defaulting an unmeasured server to
-`HaltedOnly` is pessimism that costs real features for no benefit. Revisit after item 17. Changing
-it is a one-line edit to `ServerTier::allows_while_running` plus its test, deliberately kept that
-cheap.
+#### Four servers measured, by running Agent-side RTT on them
 
-Until this is filled in, the design's viability beyond OpenOCD rests on inference from live watch
-working on J-Link — one data point, taken on a _second_ connection rather than an interleaved one.
+Not with `rsp-probe` in the end, but with the feature itself — 70-second runs of Agent-side RTT on
+real hardware, which asks the narrow question (§12 q2) continuously rather than once. The decisive
+column is "answers on a connection that itself has the `c` outstanding". Only the OpenOCD row has been measured
+The `Agent RTT` column is the stock
+configuration — a 1024-byte `defmt-rtt` ring and a 500-byte drain cap — so it compares _servers_, not
+what any of them can be pushed to. **ST-LINK tuned reaches 126.1 KB/s, 1.57× OpenOCD's own RTT
+server**, and [rtt-benchmarks.md](./rtt-benchmarks.md) has the sweep plus the contention model that
+accounts for the rest: throughput is `153.1 KB/s − 109 bytes per round trip`, whose zero-round-trip
+intercept lands within 0.7% of J-Link's probe-firmware RTT.
+
+| Server   | Verdict                                         | Tier         | Agent RTT | Adapter RTT |
+| -------- | ----------------------------------------------- | ------------ | --------- | ----------- |
+| OpenOCD  | Yes — and from source, no halt gate (§4.2.1)    | `Full`       | 74.3 KB/s | 50.9 KB/s   |
+| ST-LINK  | Yes — a minute, no stall                        | `Full`       | 78.0 KB/s | 62.4 KB/s   |
+| J-Link   | Yes — a minute, no stall                        | `Full`       | 80.5 KB/s | 68.3 KB/s   |
+| probe-rs | Yes — but at ~20 ms a round trip                | `Full`       | 6.2 KB/s  | —           |
+| pyOCD    | **No — it queues the read until the next halt** | `HaltedOnly` | —         | 24.8 KB/s   |
+
+**probe-rs permits everything and is an order of magnitude slower at it.** The latency is its own, and
+visible without us — which is the only evidence needed, and the only evidence to rely on: its
+handshake with GDB takes ~10–12 ms per packet before the Agent has sent anything (`qSupported` 0.3 → 10.0 ms, `vCont?` 10.3 → 22.1 ms, `vMustReplyEmpty` 22.4 → 34.7 ms). The
+tier stays `Full` because a tier describes what a server _permits_; gating it on speed would make a
+slow server silently featureless instead of merely slow. Trace excerpt in
+[rtt-benchmarks.md](./rtt-benchmarks.md).
+
+probe-rs is also the only server observed to emit `#` or `$` as a run-length **count** byte, which the
+manual forbids and GDB tolerates anyway. That cost a framing fix on our side — `scan_frame` in
+`gdb_rsp/frame.rs` — and the lesson generalises: a relay must be **at least as tolerant as GDB**,
+because being stricter turns another implementation's liberty into our own outage.
+
+**pyOCD is the one that does not work, and it fails in a way worth recording.** It does not refuse
+the read and it does not error: it _queues_ it and answers when the target next stops. Observed as
+five consecutive two-second timeouts through a run, every one of them answered within a millisecond
+of the halt that followed. The target was running throughout — `WrOff` advanced from 0 to 0x2f9 — so
+the data was there and unreachable. Its late replies then matched nothing and were forwarded to GDB,
+which reported `Unknown remote qXfer reply` against our RTT descriptor; that consequence is fixed
+(`MuxCore::abandoned_replies`), but the tier is what stops it arising. For pyOCD,
+`engine: "builtin-typescript"` is not a fallback but the only option, because the
+adapter's own engine reads over a **second** connection where pyOCD answers happily.
+
+**`ServerTier::Unknown` still gates as `HaltedOnly`, and the case for that has weakened.** Three of
+four measured servers answer while running, so the pessimistic default is now the minority
+behaviour, and it fails _silently_ — RTT simply produces nothing on an unmeasured server, which
+reads as a bug rather than as caution. Against that: pyOCD proves the permissive default can be
+wrong. What has changed since this paragraph was written is the blast radius. A server that queues
+now produces logged timeouts and dropped late replies instead of a corrupted GDB session, so
+optimism costs a diagnosable failure rather than a broken debug session.
+
+Still a judgement call about servers neither measurement covers — probe-rs, QEMU, Black Magic, custom
+stubs — and `debugFlags.rspTier` is how to settle each. Changing the default remains a one-line edit
+to `ServerTier::allows_while_running` plus its test, deliberately kept that cheap.
 
 ---
 
@@ -1173,7 +1523,7 @@ working on J-Link — one data point, taken on a _second_ connection rather than
 
 `ServerSession.startServer()` only builds a `ProxyClient` when `args.hostConfig` is set
 (`packages/mcu-debug/src/adapter/server-session.ts:73`). In the plain local case — probe on the
-same machine as the DA, which is most users — `mdbg proxy` is not in the data path at all, and GDB
+same machine as the DA, which is most users — `mcu-debug-agent proxy` is not in the data path at all, and GDB
 connects to the gdb-server directly. **A mux that is not in the data path cannot mux anything.**
 
 The mechanism to fix this already exists: `hostConfig.type = "local"`
@@ -1184,9 +1534,17 @@ exposed in package.json schema"_), and the serial subsystem already uses it. So 
 This is now the preferred outcome for its own sake, independent of this feature — one data path,
 one implementation, one set of behaviours to test — and the singleton work
 ([Singleton-Tier1-Plan.md](./Singleton-Tier1-Plan.md)) already makes a long-lived local Agent
-ordinary. The alternative (a separate `mdbg` subcommand the DA spawns for local sessions, sharing
+ordinary. The alternative (a separate `mcu-debug-agent` subcommand the DA spawns for local sessions, sharing
 the `gdb_rsp` module but not the proxy) exists as a fallback and is why §6 puts the engine at
 crate level, but it is second choice.
+
+**One thing has to go first: file syncing.** A session with `hostConfig` set syncs files from the
+extension's install directory to a remote working directory. That is right for a real remote probe
+and wrong for every local session, which would be all of them under this plan — copying files to a
+directory on the same disk they came from. Local mode exists today as a way to **simulate** a remote
+session without owning a second machine, and it earned its keep; but the simulation's cost is
+exactly the behaviour that must not survive into production. Turn the syncing off before making local
+sessions the default path, not after — item 18a, which gates item 19.
 
 **Blocking for Phase 4.** Phases 1–3 are unaffected: the codec, the mux and its tests are the same
 code either way.
@@ -1259,8 +1617,8 @@ on them.
 - **Capture real traffic.** `set debug remote 1` in GDB produces a usable transcript; capture one
   per server (OpenOCD, J-Link, pyOCD, ST-LINK, probe-rs, QEMU) and commit them as fixtures. They
   pay for themselves the first time a server does something unexpected.
-- Run with **`npm run test:rust`**, not bare `cargo test` (AGENTS.md — the wrapper runs the
-  prettier pass, so a test run leaves no whitespace churn in generated TS).
+- Run with **`npm run test:rust`**, not bare `cargo test` (AGENTS.md — only the wrapper syncs
+  the ts-rs generated TS into `packages/shared`).
 
 ---
 
@@ -1270,7 +1628,7 @@ Phases 1–3 do not depend on the §8 decision. Each item is sized to be a revie
 
 ### Phase 1 — Codec and state (pure, no I/O)
 
-- [x] **1.** Create `packages/mdbg/src/gdb_rsp/`, registered in `lib.rs`. Removed the orphan
+- [x] **1.** Create `packages/mcu-debug-agent/src/gdb_rsp/`, registered in `lib.rs`. Removed the orphan
       `proxy_helper/proxy_server/gdb_rsp.rs` — it had **no `mod` declaration anywhere**, so it had
       never been compiled, which is why its camelCase field never tripped clippy. `packet.rs`,
       `caps.rs` and `state.rs` are created by their own items below rather than as empty files.
@@ -1320,16 +1678,30 @@ Phases 1–3 do not depend on the §8 decision. Each item is sized to be a revie
       caller that wants the whole schedule, `ReadAssembler`/`WriteAssembler` for one that goes step
       by step. Handles **short replies** by resuming from where the stub stopped, refuses to spin on
       a zero-length answer, and reports how far a failed write got. Pure — no I/O.
-- [ ] **11b.** The blocking `read_memory`/`write_memory` façade over `chunk.rs` + `MuxCore`, once
-      the threaded shell exists to drive it. **No attach/detach protocol** (§4.7.2): consumers are
-      in-process and session-scoped, so `ConsumerId` for reply routing is all that is needed.
+- [x] **11b.** The blocking `read_memory`/`write_memory` façade over `chunk.rs` + `MuxCore`, in
+      `consumer.rs`. **No attach/detach protocol** (§4.7.2): consumers are in-process and
+      session-scoped, so `ConsumerId` for reply routing is all that is needed. `Consumer` is a
+      channel handle, an id, a timeout and an endianness, and is cheap to clone onto a feature's own
+      thread. Capabilities are re-read **per call**, not cached at construction: they are learned
+      from GDB's `qSupported` exchange, which may not have happened when the consumer was built, and
+      a consumer created too early would otherwise chunk to the 400-byte default for the whole
+      session.
+      Two things came out of writing it. **`Consumer::ready()`**, over a new
+      `MuxCore::agent_gate_open()` — the send gate with the "is anything queued" test removed.
+      Everything in that gate makes a submitted packet _wait_ rather than fail, so a poll loop that
+      submits while the gate is shut gets `Timeout` seconds later, which is both slow and a
+      misdiagnosis of a stall as a fault. And **`read_memory_partial`/`write_memory_partial`**, which
+      give `ReadAssembler::collected()` and `WriteAssembler::remaining()` the callers they were
+      written for. `read_memory` still discards a partial, deliberately: RTT must not consume half a
+      ring buffer, because advancing the read pointer by what arrived desynchronises the channel for
+      the rest of the session.
 - [x] **12.** Verbatim-forwarding test — both directions fed **one byte at a time, interleaved**,
       asserting the forwarded streams are byte-identical to the input with no consumers attached.
       Plus routing, gating, ack and timeout unit tests.
 
 ### Phase 3 — Integration into `ProxyServer`
 
-- [ ] **13.** Retain `stream_id_str` on `PortInfoListner`/`PortInfo` (it is already on the wire in
+- [x] **13.** Retain `stream_id_str` on `PortInfoListner`/`PortInfo` (it is already on the wire in
       `PortReserved`; the Agent throws it away today). **Also add to `PortReserved`**, for `GdbRsp`
       streams: `packet_size` (§4.7.1), so the TypeScript side can retire its blind 512-byte chunking
       on paths that do not go through `chunk.rs`; and the **mux listener port** the Agent bound for
@@ -1343,41 +1715,175 @@ Stderr, GdbRsp { core }, Swo, Tcl, Telnet, Console, Other }` classified once at 
       `portsNeeded`.
       _This enum is also what [Stream-Flow-Control.md](./Stream-Flow-Control.md) needs for its own
       throttling policy — one classification serves both._
-- [ ] **14.** Give the mux ownership of the server socket for `StreamKind::GdbRsp` streams,
+- [ ] **13a.** _(deferred, needs a TypeScript consumer.)_ The `PortReserved` wire fields item 13
+      described but did not need: `packet_size` (§4.7.1), so the TS side can retire its blind
+      512-byte chunking on paths that do not go through `chunk.rs`; and the mux listener port for the
+      local topology (§4.7.2), which becomes that stream's `localPort`. Both are additive and wait on
+      item 19.
+
+- [x] **14.** Give the mux ownership of the server socket for `StreamKind::GdbRsp` streams,
       replacing that stream's `read_and_forward` and the direct `pinfo.stream` write in
       `message_loop`. **One mux, on the core's controller `GdbRsp` stream only** (§4.7) — the
       connection that drives execution, and so the only one with a usable run-state model. Secondary
       streams from `handle_duplicate_stream` (the live-watch GDB) keep `read_and_forward` as today and
       are not the mux's concern.
+      _Done in `proxy_server/rsp_mux.rs`, the only file that names both `gdb_rsp` and the proxy._
+      Three things were not obvious until the wiring was written:
+      **(a)** the decision has to be made on the message-loop thread, where `stream_meta` lives, and
+      _sent_ to the port waiter — which is already holding a read clone and would otherwise read it
+      too. Two readers on one socket do not duplicate traffic, they **split** it, so each thread gets
+      part of every packet. Hence `StreamForward::{Direct, MuxOwned}` returned on the existing
+      readiness handshake, one decision point instead of two.
+      **(b)** the mux gets two fresh `try_clone`s and `message_loop` keeps `pinfo.stream`, because the
+      remaining uses of that field are all `is_some()` liveness checks (`StreamStatus`,
+      `DuplicateStream`, `StartStream`). The single write site is now behind the `rsp_channels`
+      lookup, so the two paths can never both be live for one stream.
+      **(c)** the mux must start _before_ the stream is registered, or GDB's first bytes could be
+      written straight to the socket and the mux would take over mid-packet.
 - [ ] **15.** End-to-end pass-through validation: a real debug session against OpenOCD with the mux
       in the path and **no consumers attached** must be indistinguishable from today — same
       behaviour, no measurable added latency. This is the gate before any consumer work; if it
       does not hold, nothing after it matters.
+      **`--no-rsp-mux` is the control arm**: the same binary, the same session, the old
+      `read_and_forward` path. Run it both ways and compare rather than comparing against memory.
+      `--rsp-trace packets` on the mux arm shows what actually crossed the wire; the round-trip times
+      on it are the latency figure this item asks for.
+      _Already passing against a fake RSP server through the real proxy binary_ — classification, mux
+      ownership, the waiter standing down, both directions byte-for-byte, `TargetState::Stopped`
+      observed from the `?` reply, and the trace file written. That clears the wiring; only hardware
+      can clear the timing and OpenOCD's real packet mix.
+- [ ] **15b.** React to the GDB packets that mean something to us. None of this needs a wire change or
+      any client cooperation, which makes it a useful backstop whatever else is true — though the
+      _primary_ signal for "GDB went away" belongs in the transport, not here (item 15c).
+      **(a)** Reset the GDB side of `MuxCore` on `D`+`OK` and on a fresh `qSupported`, and log the
+      no-ack-reconnect hazard when it is detectable. Tests: a `D` is forwarded even with a request of
+      ours in flight, and a second `qSupported` clears the previous GDB's pending entries without
+      touching ours.
+      **(b)** Publish `\x03` to consumers rather than gating them (§2 invariant 3). The signal is
+      already there and unused — `StateTracker` sets `interrupt_pending` and only its own tests read
+      it. What a consumer should do with it is **TBD and per consumer**: a memory read is what GDB is
+      about to do anyway, while a trace drain may want a final pass or an immediate stop. Settle it by
+      experiment, one consumer at a time, once there are consumers to experiment on.
+      **(c)** ~~Decide whether `\x03` gets a pending entry of its own.~~ **Settled: it stays
+      unmodelled**, and the manual is what settles it — see §3.13. "Stubs are not required to
+      recognize these interrupt mechanisms", so a pending entry for an interrupt could legitimately
+      never be retired; and when the stub _does_ honour it, the stop reply that follows is the one the
+      outstanding resume is already waiting for, so there is nothing for a second entry to match. The
+      FIFO does not need to learn that one reply can retire two entries. Note for (b): a queued
+      interrupt survives a resume (§3.13), so a consumer that backs off while one is pending must not
+      assume a resume cleared it.
+- [x] **15c.** **The funnel had no client→server stream close.** Not an RSP matter — it affects every
+      stream the Agent serves — but the mux is what made the cost visible, so it is recorded here. The
+      client-side defects it interacts with are catalogued in
+      [Proxy-Client-Stream-Issues.md](./Proxy-Client-Stream-Issues.md).
+      What it cost, by stream, and why each is now closed:
+      **SWO** kept streaming bytes nobody would read — real bandwidth in the remote topology, and an
+      unbounded `fromServerBuffer` in the client. A **duplicated gdb stream** kept its second
+      connection to the gdb-server open after the live-watch GDB had gone, holding a
+      `-gdb-max-connections` slot for nothing (§4.7). For the **controller gdb stream** it was the
+      missing call to `RspChannel::gdb_disconnected()`, which existed with no caller.
+      **Done**, in four pieces:
+    - `ControlRequest::CloseStream { stream_id }` on the wire, sent from `cleanupSocket` in
+      `proxy-client.ts` — the only place that can see it, since a consumer's socket terminates on the
+      client side and the Agent has no way to observe it.
+    - `ProxyServer::release_stream`, shared by the client-initiated close and the gdb-server-initiated
+      one, implementing both decisions below.
+    - `stop_rsp_mux` now takes a `StreamEnd`, and tells the mux `gdb_disconnected()` when the
+      **client** is what left. That is the transition §3.11 says is invisible on the wire, so the
+      transport is the only thing that can report it. Thin today because no consumers are attached
+      yet; the ordering is what makes it stop being thin without a redesign.
+    - The **cascade**: `RemoteServer.close()` sets `endingSession` before destroying its sockets,
+      which silences `cleanupSocket`, so closing the _original_ stream never reported the duplicates
+      on its listener. `close(notifyAgent)` reports them first. Covered by
+      `proxy-client-streams.test.ts`.
+      Both decisions were taken as written. **(a)** A duplicated stream is dismantled completely; it
+      was created on demand and its port belongs to its parent. **(b)** The original becomes
+      re-openable rather than gone: `conn = StreamConn::Idle` — that variant already means "port
+      known, nothing connected" — at the cost of `StreamStatus` reporting `Ready` rather than
+      `NotAvailable`, which is the more truthful answer anyway. (b) applies to **both** paths now; the
+      server-initiated one still did `streams.remove()`, so a reconnect after the gdb-server dropped a
+      connection failed as an unknown stream id.
+      The 1:1 rule in §4.7.5 is what makes the notification unambiguous: one consumer per stream.
+      **Not unit-tested on the Rust side.** `release_stream` needs a live `ProxyServer`, which has no
+      cheap constructor, so the split is covered only by the TS tests and the full-server test. If it
+      regresses, the symptom is a reconnect refused as an unknown stream id.
+- [ ] **15d.** **Keep the mux alive across a GDB reconnect.** Falls out of 15c and is deliberately not
+      part of it. Today the channel's lifetime is the server connection's: GDB leaving closes it, and a
+      new GDB gets a new connection and a new mux. That is coherent and it is what makes (b) above
+      simple, but it means a reconnecting GDB walks into §4.7.4 — OpenOCD wipes breakpoints and
+      watchpoints on every new connection. Holding the server connection open across the gap would
+      avoid that, and would let Agent consumers keep working while no GDB is attached, which is what
+      `gdb_disconnected()` retains our pending requests _for_. The cost is a stream that is `Muxed`
+      with no GDB on it — a state nothing else models — and `handle_start_stream` having to reattach to
+      a live channel instead of spawning a port waiter. It would also retire the no-ack hazard at the
+      end of §3.11: a reconnecting GDB expects acks from a socket that is still in no-ack mode, and the
+      mux can currently only _notice_ that, because it cannot put the server back. Reusing the
+      connection means there is nothing to put back — the mux's own ack state is already correct for
+      it. **Worth doing only once consumers exist**
+      (Phase 4), since without them an idle mux holds a `-gdb-max-connections` slot and buys nothing.
 - [ ] **16.** Publish the mux's observations to interested parties (`TargetState` changes, `RspCaps`,
       GDB disconnect). **No per-core state extraction needed** — §4.7's controller rule means the only
       connection ever muxed is the one that resumes, so `MuxCore`'s own `StateTracker` is correct by
       construction. Revisit only if the maximal mux (§12 q4) is ever taken on.
-- [x] **17a.** `mdbg rsp-probe` (§7) — a raw-RSP diagnostic that asks a live gdb-server every
+- [ ] **16b.** Check each server in §7 for the §4.7.4 pattern — target state disturbed, or worse, by
+      the mere arrival of a second GDB connection. **probe-rs crashes** rather than refusing, so for it
+      the answer must come from a declared limit and never from an attempt (§4.7.5). OpenOCD wipes breakpoints and watchpoints; the others are
+      unknown and `rsp-probe` cannot see it, since it is a side effect on the _first_ connection.
+      Worth an upstream one-liner for OpenOCD regardless of what we do here.
+- [x] **17a.** `mcu-debug-agent rsp-probe` (§7) — a raw-RSP diagnostic that asks a live gdb-server every
       matrix question in one pass, including the one **no arrangement of GDB processes can test**
       (does it answer `m` while a `c` is outstanding). Tested against fake servers that do and do
       not answer while running, so a `no` is a real finding rather than a timeout in our own code.
 - [x] **17b (OpenOCD).** Run on hardware: both critical cells **YES** — `m` answered in 0.5 ms with a
       `c` outstanding on the same connection, and a resume issued on conn2 answered on conn2. Tier
       **`Full`**. §7's OpenOCD column is complete.
-- [ ] **17c.** The other five: J-Link, ST-LINK, pyOCD, probe-rs, QEMU. Closed source or a different
-      architecture, so `rsp-probe` is the only way in — there is no chain to trace as there was for
-      OpenOCD.
+- [ ] **17c.** The other five: J-Link, ST-LINK, pyOCD, probe-rs, QEMU.
+      **Test `JLinkGDBServer`, and do not infer from Ozone.** SEGGER's own debugger talks to the DLL
+      directly and can do things its gdb-server does not expose over RSP; the matrix is about what the
+      gdb-server answers, so an Ozone capability is not evidence for a column here. The same caution
+      applies to any vendor GUI debugger sharing a probe backend with a gdb-server. `rsp-probe` is the way in for
+      the closed ones; pyOCD and probe-rs have source to read, as OpenOCD did.
+      **pyOCD now advertises `QNonStop`**, which is suggestive rather than conclusive. Non-stop mode's
+      defining property is that the stub keeps answering packets while threads run, so a stub that
+      implements it honestly must have no halt gate on its memory path — which is the §7 question. But
+      advertising a feature is not implementing it, and the tier we care about is about **all-stop**
+      behaviour on a connection with a `c` outstanding; we never enter non-stop mode (§3.6). So treat
+      it as a strong prior that pyOCD is at least `Full`, and confirm with `rsp-probe` plus the
+      source now in hand. If it holds, it is the second independent data point that `Full` is normal
+      rather than an OpenOCD peculiarity.
+      **Measure in the mode we actually use.** A server may legitimately behave differently once
+      non-stop is negotiated — the same way a stub is supposed to withhold extended behaviours from a
+      plain `remote` client that did not ask for `extended-remote`. So a `Full` result observed in
+      non-stop would not transfer to all-stop, and all-stop is where we live. `rsp-probe` never
+      negotiates non-stop, which is exactly why that is the right default. Worth knowing too that
+      OpenOCD **declines** `QNonStop` outright and says why — its threading model cannot honour it —
+      which is the honest position; a server that advertises it may simply mean something narrower by
+      it.
 
 ### Phase 4 — Consumers _(blocked on §8)_
 
-- [ ] **18.** Decide and record how local (non-proxy) sessions reach the Agent. Preferred:
-      `hostConfig.type = "local"` for all sessions.
+- [x] **18.** Decide and record how local (non-proxy) sessions reach the Agent. **Done: every session
+      goes through the Agent**, which was the preferred outcome in §8 — one data path, one
+      implementation, one set of behaviours to test. Verified against OpenOCD, pyOCD, ST-LINK and J-Link.
+- [x] **18a.** Stop syncing files when the "remote" is local. **Done** — `syncFiles` skips a local
+      session, so nothing is copied to a directory on the same disk it came from. Local mode had been
+      standing in for a remote session without a second machine and did that job well; this retired
+      the simulation, not the feature, and real remote sessions still sync.
 - [ ] **19.** Expose the primitive to TypeScript: control requests/events for memory read/write and
       state subscription, authored in Rust with `ts_rs` and exported in `ensure_ts_exports`
       (AGENTS.md — never hand-write the generated TS).
 - [ ] **20.** Port RTT: move the control-block walk from `rtt-builtin.ts` onto the mux, on its own
       thread, with the existing decoder pipeline unchanged. Keep the TS path behind a switch until
       parity is measured. Server-side RTT stays available and unchanged.
+- [ ] **20a.** _(low priority.)_ Move live watch onto the controller connection as an Agent
+      **consumer** — memory reads and writes through item 11b/19, not a second GDB. This is the
+      answer to §12 q4 and it removes, in one move, `duplicateStream`'s extra connection,
+      `CDLiveWatchSetup` and `-gdb-max-connections`, the §4.7.4 breakpoint wipe, and the fact that a
+      secondary connection can never learn the run state. **Priority is per use case, not global:** for
+      sessions that halt normally it stays low, because the two-GDB path works; for a target that must
+      keep running it is the only route with OpenOCD at all (§3.12), and there it is not an
+      optimisation. The route is known — live watch stops being a GDB and becomes a consumer like RTT —
+      so this is scheduling, not design risk.
 - [ ] **21.** Measure. RTT throughput and latency, Agent vs. live-GDB, in both topologies, plus
       GDB's own step/continue latency with a consumer active. Also settle §4.7.2 empirically:
       **local via a mux-owned TCP listener vs. local via the funnel**, watching jitter as well as
@@ -1406,14 +1912,14 @@ Stderr, GdbRsp { core }, Swo, Tcl, Telnet, Console, Other }` classified once at 
    not SWD time; and in ack mode it collides with the server's post-reply ack read. The rule
    (`depth > 1` only in no-ack mode, default 1) follows from OpenOCD's code. What remains is
    whether any other server is _less_ tolerant than OpenOCD, which recovers with a warning.
-4. **§4.7 — should the mux eventually carry multiple GDB clients on one server socket?** The case
-   got stronger in review: it would remove `duplicateStream`'s extra connections, retire
-   `CDLiveWatchSetup` and its per-server equivalents, make live watch work on strictly
-   single-connection servers, and let the mux hand the live GDB the run/stop state the server will
-   not send a second connection. The cost is virtualising per-client `qSupported`, ack mode, `Hg`
-   and `qXfer`, plus an ownership policy for `Z`/`z` — which is per-core state two GDBs would both
-   think they own, and the genuinely hard part. Out of scope here, but worth knowing whether it is
-   the intended end state, because it changes how much the Phase-2 FIFO should generalise.
+4. **§4.7 — should the mux eventually carry multiple GDB clients on one server socket?** ~~Open~~ —
+   **answered no, by removing the need.** Everything it promised (no `duplicateStream` connections,
+   no `CDLiveWatchSetup`, live watch on single-connection servers, run/stop state for the second
+   client, and no §4.7.4 breakpoint wipe) follows from making live watch an Agent **consumer**
+   instead of a second GDB — item 20a. That needs none of the hard part: no per-client `qSupported`,
+   ack mode, `Hg` or `qXfer` virtualisation, and no `Z`/`z` ownership policy between two GDBs that
+   both think they own the breakpoint table. It would only come back for a genuine second _user_
+   GDB, which nobody has asked for.
 5. **`g`/`p` register reads** (§4.5) — halted-only, and formally `Hg`-dependent on a socket where
    we may not set `Hg`. Needed for stack probing. Decide at Phase 4 item 23.
 6. **Reads while the target runs are not atomic with respect to the target.** RTT copes by design

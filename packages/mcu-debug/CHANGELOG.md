@@ -80,7 +80,93 @@
 - Restore Live Watch selection, recording, snapshot and graph command handlers
   and imports omitted during the CLI merge.
 
-## [v0.1.18] - 2026-09-??
+---
+
+Upstream release history
+
+## [v0.1.20] - 2026-10-14
+
+### General
+- The Rust executable `mdbg` is now named `mcu-debug-agent`. Most people do not use this executable directly
+  except when using `ssh` without VSCode. This executable for Windows also identifies itself as coming
+  from the "MCU Debug Authors" so it is easily identifable in the firewall dialog that may popup. This also
+  helps in the Activity Monitor, Process Viewer, pkill, ps, etc. to identify the agent process
+
+
+## [v0.1.19] - 2026-10-09
+
+### General
+
+- Fixed a compatibility issue with cortex-debug. The `preLaunchCommands`/`preAttachCommands` was done before gdb connected to the gdb-server. This prevented any `monitor` commands to be used. They are poorly named but now behave the same as cortex-debug. They are run right after gdb connects to the gdb-server
+- Added `preConnectCommands` which is for running any commands just before gdb connects to the gdb-server. So, no monitor commands allowed and no commands that require access to the targer
+- Fixed an issue reported https://github.com/Marus/cortex-debug/issues/1243. The fix is experimental and we may have to back it out if it causes issues like symbol table collision
+- Fixed bug with `envFile` substitions where it could ruin Windows path backslashes, it could also affect any backslashes used in regex entries. Was more of a problem in CLI launch.json processing
+
+### CLI
+
+- **Support for `!!watch` and `!!liveWatch` added.** These are the equivalent of VSCode `Watch` window and our own `MCU Debug Live Watch` window. See https://mcu-debug.github.io/mcu-debug/docs/reference/meta-commands. This brings much of the functionality of the GUI version and they are presistent across CLI sessions.
+
+## [v0.1.18] - 2026-10-05
+
+This release has a **LOT** of changes, fixes and enhancements.
+
+### General
+
+- **Fixed**: The pause button did not work if there was no breakOnReset, no runToEntryPoint and have not stopped for some other brakpoint
+- **Fixed**: Regisers were not displayed properly on non top-level frames
+- The proxy is now used for local gdb server launches as well. All debug sessions (remote and local) now use the proxy helper but this does not require the mcu-debug-proxy extension installation. Use of the proxy server has the following benefits
+  - Gdb-servers (openocd, pyocd, etc) lauched by the debugger are always terminated thereby freeing up the USB port. Before, sometimes VSCode killed our debugger before we had a chance to complete cleanuo
+  - We no longer need to search for a regex pattern on gdb-server stdout/stderr to know that the server started properly. The proxy server waits for the gdb port to open.
+  - We can now provide RTT services without a need for a second gdb-connection (some gdb-servers like probe-rs do not allow a second gdb-server).
+
+### CLI
+
+- `--batch` option added to the CLI command so that an pipe/reidrect a set of gdb/meta commands from a file
+- Also added meta commands `!!sleep ms` to sleep for the said duration, and `!!wait-stop [ms]` to wait for the
+  FW to halt before executing the next command
+- There is now a `c&` command to continue the FW in background so you can add additional commands
+- See http://localhost:3000/mcu-debug/docs/reference/meta-commands
+
+### RTT
+
+- There is now a Rust based builtin RTT provider. It is high performance and is the default where applicable (all gdb-servers execept pyOCD). pyOCD will continue to use our builtin Typescript based provider
+- THe `rttConfig` is a little bit different from the previous release. It adds a field `engine` where you can chose which implementation you would like. [`"auto"`, `"builtin-rust"`, `"builtin-typescript"`, `"gdb-server"`]. `"gdb-server"` is only applicable for OpenoCD and JLink, but we still recommend our builtin RTT service
+- RTT is now supported for all gdb-servers even they do not provide an RTT facility natively
+- Add a 'pipe' RTT decoder: You can use this to send RTT data to any program
+  and use stdio to process the data. The data output from your program is displayed
+  back in a terminal (or CLI output). So it works similar to a "console" but your
+  program processing any data first. The following is the formal definition, but you
+  only need the "port", "type" and "program" properties. "label" is recommended
+  ```
+  "rttConfig": {
+    "enabled": true,
+    "decoders": [
+      type: { enum: ["pipe"], type: "string", description: "Send this channel's bytes to an external program's stdin and show what it writes to stdout." },
+      port: { description: "RTT Channel Number (0 to 15)", default: 0, maximum: 15, minimum: 0, multipleOf: 1, type: "number" },
+      label: { description: "A label for the output window.", type: "string" },
+      program: {
+          type: "string",
+          description:
+              "Program to pipe this channel through, e.g. 'defmt-print'. Its stdin receives the raw RTT bytes and its stdout is displayed. If omitted, the bytes are counted and discarded -- which with \"stats\": true measures the channel's throughput with nothing else in the path.",
+      },
+      args: { type: "array", description: "Arguments for the program.", items: { type: "string" }, default: ["-e", "${executable}"] },
+      cwd: { type: "string", description: "Working directory for the program.", default: "${workspaceFolder}" },
+      env: { type: "object", description: "Additional environment variables for the program.", additionalProperties: { type: "string" }, default: {} },
+      output: {
+          type: "string",
+          enum: ["terminal", "none"],
+          default: "terminal",
+          description:
+              "Where the program's output goes. 'terminal' opens a normal RTT terminal for it. 'none' discards it, which is how you measure throughput without a terminal in the data path.",
+      },
+      stats: { type: "boolean", description: "Report the byte rate of this channel to the debug console.", default: true },
+      statsInterval: { type: "number", description: "Seconds between rate reports.", default: 5, minimum: 1 },
+    ]
+  }
+  ```
+
+### Live Watch
+- In certain cases, live-watch did not automatically start and showed variables as "not available"
 
 ### Find in the MCU DEBUG panel
 

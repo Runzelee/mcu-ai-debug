@@ -35,8 +35,8 @@ import { IOTerminal } from "./io-terminal";
 import { GDBServerConsole } from "./server-console";
 import { CDebugSession, CDebugChainedSessionItem } from "../common/cli-session";
 import { ServerConsoleLog } from "../adapter/server-console-log";
-import { logger } from '../common/logger';
-import { VscodeOutputChannelTransport } from './vscode-transport';
+import { logger } from "../common/logger";
+import { VscodeOutputChannelTransport } from "./vscode-transport";
 import { isVarRefGlobalOrStatic } from "../adapter/var-scopes";
 import { getWSLNetworkingMode, ProvisioningResults, ProxyProvisionRequest, setDevelopmentModeEnvVars } from "@mcu-debug/shared";
 import { createRTTSource, handleRTTConfigureEvent } from "../common/rtt-source";
@@ -53,7 +53,7 @@ class ServerStartedPromise {
         public readonly promise: Promise<vscode.DebugSessionCustomEvent>,
         public readonly resolve: any,
         public readonly reject: any,
-    ) { }
+    ) {}
 }
 
 export class MCUDebugExtension {
@@ -183,7 +183,7 @@ export class MCUDebugExtension {
             // cannot be obtained from vscode.extensions in a remote window -- see
             // activate-proxy.ts -- so this asks the proxy directly.
             vscode.commands.registerCommand("mcu-debug.checkProxyExtension", () => checkProxyCommand(context)),
-            // ...and this one is about the long-lived `mdbg proxy` daemon (the Probe Agent) on
+            // ...and this one is about the long-lived `mcu-debug-agent proxy` daemon (the Probe Agent) on
             // the machine with the probe, which outlives every window and was invisible from here.
             vscode.commands.registerCommand("mcu-debug.probeAgentStatus", () => probeAgentStatusCommand(context)),
 
@@ -278,8 +278,16 @@ export class MCUDebugExtension {
     private updateSessionContext() {
         const sessions = CDebugSession.CurrentSessions;
         vscode.commands.executeCommand("setContext", `mcu-debug:${MCUDebugKeys.CHAINED_SESSIONS_ACTIVE}`, sessions.length > 1);
-        vscode.commands.executeCommand("setContext", `mcu-debug:${MCUDebugKeys.HAS_RUNNING_SESSIONS}`, sessions.some((s) => s.status === "running"));
-        vscode.commands.executeCommand("setContext", `mcu-debug:${MCUDebugKeys.HAS_STOPPED_SESSIONS}`, sessions.some((s) => s.status === "stopped"));
+        vscode.commands.executeCommand(
+            "setContext",
+            `mcu-debug:${MCUDebugKeys.HAS_RUNNING_SESSIONS}`,
+            sessions.some((s) => s.status === "running"),
+        );
+        vscode.commands.executeCommand(
+            "setContext",
+            `mcu-debug:${MCUDebugKeys.HAS_STOPPED_SESSIONS}`,
+            sessions.some((s) => s.status === "stopped"),
+        );
     }
 
     /**
@@ -350,7 +358,7 @@ export class MCUDebugExtension {
     private examineMemory() {
         const cmd = "mcu-debug.memory-view.addMemoryView";
         vscode.commands.executeCommand(cmd).then(
-            () => { },
+            () => {},
             (e) => {
                 const installExt = "Install MemoryView Extension";
                 vscode.window
@@ -437,10 +445,6 @@ export class MCUDebugExtension {
         this.functionSymbols = [];
         session.customRequest("get-arguments").then(
             (args) => {
-                if (args.pvtRttConfig) {
-                    args.rttConfig = args.pvtRttConfig;
-                    delete args.pvtRttConfig;
-                }
                 newSession.config = args;
                 let svdfile = args.svdFile;
                 if (!svdfile) {
@@ -512,21 +516,21 @@ export class MCUDebugExtension {
             case "rtt-configure":
                 this.receivedRTTConfigureEvent(e);
                 break;
+
             case "post-initialized":
                 this.receivedPostInitializedEvent(e);
                 break;
             case "record-event":
                 this.receivedEvent(e);
                 break;
+            case "custom-event-post-connect-server":
+                this.receivedPostConnectServerEvent(e);
+                break;
             case "custom-event-post-start-server":
                 this.startChainedConfigs(e, ChainedEvents.POSTSTART);
                 break;
             case "custom-event-post-start-gdb":
                 this.startChainedConfigs(e, ChainedEvents.POSTINIT);
-                this.liveWatchProvider?.debugSessionStarted(session);
-                if (!session.parentSession) {
-                    void vscode.commands.executeCommand("mcu-debug.liveWatch.focus");
-                }
                 break;
             case "custom-event-session-terminating":
                 ServerConsoleLog(`Got event for sessions terminating PID=${process.pid}`);
@@ -567,10 +571,15 @@ export class MCUDebugExtension {
         }
     }
 
-    private receivedPostInitializedEvent(e: vscode.DebugSessionCustomEvent) {
-        // Handle the post-initialized event here
-        this.liveWatchProvider.postInitializeNotification(e);
+    private receivedPostConnectServerEvent(e: vscode.DebugSessionCustomEvent) {
+        // Handle the post-connect-server event here
+        this.liveWatchProvider?.debugSessionStarted(e);
+        if (!e.session.parentSession) {
+            void vscode.commands.executeCommand("mcu-debug.liveWatch.focus");
+        }
     }
+
+    private receivedPostInitializedEvent(e: vscode.DebugSessionCustomEvent) {}
 
     private signalPortsAllocated(e: vscode.DebugSessionCustomEvent) {
         if (this.serverStartedEvent) {
@@ -699,7 +708,7 @@ export class MCUDebugExtension {
                 // vscode.debug.stopDebugging(s.session);
                 ServerConsoleLog(`Sending custom-stop-debugging to ${s.session.name} PID=${process.pid}`);
                 s.session.customRequest("custom-stop-debugging", e.body.info).then(
-                    () => { },
+                    () => {},
                     (reason) => {
                         vscode.window.showErrorMessage(`mcu-debug: Bug? session.customRequest('set-stop-debugging-type', ... failed ${reason}\n`);
                     },
@@ -720,8 +729,8 @@ export class MCUDebugExtension {
                 }
                 if (s.config.pvtMyConfigFromParent.lifecycleManagedByParent) {
                     s.session.customRequest("reset-device", type).then(
-                        () => { },
-                        (reason) => { },
+                        () => {},
+                        (reason) => {},
                     );
                 }
             }, false);
@@ -856,7 +865,7 @@ export class MCUDebugExtension {
         handleRTTConfigureEvent(e.body, mySession, (decoder: RTTConsoleDecoderOpts, src: SocketRTTSource) => {
             const newTerminal = new IOTerminal(decoder, src);
             if (vscode.debug.activeDebugConsole) {
-                vscode.debug.activeDebugConsole.appendLine(`Created RTT terminal for channel ${decoder.port} on tcp port ${decoder.tcpPort}`);
+                vscode.debug.activeDebugConsole.appendLine(`Created RTT terminal for channel ${decoder.port} on tcp port ${decoder.pvtTcpPort}`);
             }
         });
     }
@@ -987,7 +996,7 @@ exec node "${fSlashPath}" "\$@"
                 if (existing === content) {
                     shouldWrite = false;
                 }
-            } catch { }
+            } catch {}
         }
         if (shouldWrite) {
             try {
@@ -1006,7 +1015,7 @@ exec node "${fSlashPath}" "\$@"
                 if (path.resolve(p).toLowerCase() === binDir) {
                     return true;
                 }
-            } catch { }
+            } catch {}
         }
         return false;
     }
@@ -1017,11 +1026,11 @@ exec node "${fSlashPath}" "\$@"
                 return s.toLowerCase();
             }
             return s;
-        }
+        };
         const platPath = toLower(data?.resultsFile || "");
         if (!platPath || !platPath.startsWith(toLower(os.tmpdir()))) {
             MCUDebugChannel.debugMessage(`Error: resultsFile must be in the temporary directory. Provisioning results deposited at: ${data.resultsFile}`);
-            return
+            return;
         }
         try {
             fs.writeFileSync(data.resultsFile, JSON.stringify(data), { encoding: "utf8" });
@@ -1346,7 +1355,7 @@ class MyUriHandler implements vscode.UriHandler {
     handleUri(uri: vscode.Uri): vscode.ProviderResult<void> {
         // vscode.window.showInformationMessage(`[mcu-debug] handleUri called with URI: ${uri.toString()}`);
         logTmp(`[mcu-debug] handleUri called with URI: ${uri.toString()}`);
-        if ((uri.path === "/provision") && uri.query) {
+        if (uri.path === "/provision" && uri.query) {
             // The request is one JSON param (`req`) so every field keeps its real
             // type — `v` is a number, `args` is an array. (URLSearchParams would
             // otherwise String()-coerce everything to strings / "[object Object]".)
@@ -1375,9 +1384,9 @@ class MyUriHandler implements vscode.UriHandler {
                         } else {
                             this.depositProvision(obj, `No result returned from command: ${cmd}`, undefined);
                         }
-                    })
+                    });
                 } catch (e) {
-                    this.depositProvision(obj, cmd + ': Error: ' + (e ? e.toString() : "unknown error"), undefined);
+                    this.depositProvision(obj, cmd + ": Error: " + (e ? e.toString() : "unknown error"), undefined);
                 }
             }
         }
@@ -1409,11 +1418,7 @@ class MyUriHandler implements vscode.UriHandler {
                 }
             }, 30_000); // 30 seconds timeout for user to respond
             const choices = ["Deny", "Allow", "Always Allow"];
-            const result = await vscode.window.showWarningMessage(
-                `The authority "${authority}" is requesting access to the MCU Debug Proxy. Do you want to allow it?`,
-                { modal: true },
-                ...choices
-            );
+            const result = await vscode.window.showWarningMessage(`The authority "${authority}" is requesting access to the MCU Debug Proxy. Do you want to allow it?`, { modal: true }, ...choices);
 
             if (result === choices[1] || result === choices[2]) {
                 if (result === choices[2]) {
@@ -1446,7 +1451,7 @@ export async function activate(context: vscode.ExtensionContext) {
         setHostAdapter(new VscodeAdapter(context));
         Reporting.activateTelemetry(context);
         MCUDebugChannel.createDebugChannel();
-        logger.add(new VscodeOutputChannelTransport(MCUDebugChannel.outputChannel, { level: 'debug' }));
+        logger.add(new VscodeOutputChannelTransport(MCUDebugChannel.outputChannel, { level: "debug" }));
 
         // Nudge the user to install the companion proxy extension before anything depends on
         // it -- the failure this avoids is discovering it is missing at the moment F5 is
@@ -1461,7 +1466,7 @@ export async function activate(context: vscode.ExtensionContext) {
         MCUDebugChannel.debugMessage(`Starting mcu-debug extension. Version = ${version}, Path = ${context.extensionPath}, PID=${process.pid}`);
         let wsType = vscode.env.remoteName ?? "local";
         if (wsType === "wsl") {
-            wsType += '-' + getWSLNetworkingMode();
+            wsType += "-" + getWSLNetworkingMode();
         }
         MCUDebugChannel.debugMessage(`Workspace location type: ${wsType}`);
         if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {

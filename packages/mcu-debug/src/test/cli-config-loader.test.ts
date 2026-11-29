@@ -66,6 +66,36 @@ test("normalizes a relative working directory exactly once", async () => {
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test("legacy RTT settings survive launch configuration resolution", async () => {
+    const cwd = process.cwd();
+    const fixtures = [
+        { options: { useBuiltinRTT: true }, engine: "builtin-typescript", serve: undefined },
+        { options: { useBuiltinRTT: false }, engine: "gdb-server", serve: undefined },
+        {
+            options: { useBuiltinRTT: { enabled: true, hostName: "localhost", tcpPort: 19001 } },
+            engine: "builtin-typescript",
+            serve: { hostName: "localhost", tcpPort: 19001 },
+        },
+        { options: { useBuiltinRTT: true, engine: "auto" }, engine: "builtin-rust", serve: undefined },
+    ];
+    for (const { options, engine, serve } of fixtures) {
+        const args = {
+            config: "RTT",
+            configParsed: {
+                name: "RTT", type: "mcu-debug", request: "launch", servertype: "openocd",
+                cwd, executable: "test.elf", configFiles: ["target/stm32h7x.cfg"],
+                rttConfig: { enabled: true, decoders: [{ type: "console", port: 0 }], ...options },
+            },
+        };
+        const resolved = await new CLIConfigLoader(args, logger, false).loadConfiguration(args);
+        assert.ok(resolved?.rttConfig, messages.join("\n"));
+        assert.equal(resolved.rttConfig.engine, engine);
+        assert.deepEqual(resolved.rttConfig.serve, serve);
+        assert.equal(resolved.rttConfig.useBuiltinRTT, undefined);
+        assert.equal(args.configParsed.rttConfig.useBuiltinRTT, options.useBuiltinRTT);
+    }
+});
+
 test("unresolved command variables never reach path normalization", async () => {
     const args = { config: "unresolved", configParsed: {
         name: "unresolved", type: "mcu-debug", cwd: "${workspaceRoot}",

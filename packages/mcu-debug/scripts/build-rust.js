@@ -11,7 +11,7 @@ const root = path.resolve(__dirname, "../../..");
 
 // CI assembles the five platform binaries before packaging the unified VSIX.
 if (process.env.SKIP_RUST_BUILD === "true" || process.env.SKIP_RUST_BUILD === "1") {
-    console.log("SKIP_RUST_BUILD is set; using prebuilt mdbg binaries.");
+    console.log("SKIP_RUST_BUILD is set; using prebuilt mcu-debug-agent binaries.");
     process.exit(0);
 }
 
@@ -28,13 +28,11 @@ if (mode !== "dev") {
     process.exit(1);
 }
 
-const rustDir = path.join(root, "packages", "mdbg");
+const rustDir = path.join(root, "packages", "mcu-debug-agent");
 const binDir = path.join(root, "packages", "mcu-debug", "bin");
 const proxyBinDir = path.join(root, "packages", "mcu-debug-proxy", "bin");
 const target = "x86_64-pc-windows-msvc";
-const binName = "mdbg.exe";
-const prettier = path.join(root, "node_modules", ".bin", "prettier.cmd");
-const sharedDir = path.join(root, "packages", "shared");
+const binName = "mcu-debug-agent.exe";
 
 function run(cmd, args, opts) {
     const result = spawnSync(cmd, args, { cwd: rustDir, stdio: "inherit", shell: false, ...opts });
@@ -47,19 +45,14 @@ function run(cmd, args, opts) {
 
 console.log("Dev build (Windows native): building for host platform (debug)");
 
-// Generate TypeScript exports via ts_rs
+// Generate TypeScript exports via ts_rs into the staging dir, then sync them into packages/shared
+// (prettier-formatted, only changed files written) -- see scripts/sync-ts-exports.js
+const syncTs = path.join(root, "scripts", "sync-ts-exports.js");
 console.log("Generating TypeScript exports...");
+run(process.execPath, [syncTs, "clean"]);
 run("cargo", ["test", "--lib", "da_helper::helper_requests::tests::ensure_ts_exports", "--quiet"]);
 run("cargo", ["test", "--lib", "proxy_helper::proxy_server::tests::ensure_ts_exports", "--quiet"]);
-
-// Format generated TS files with prettier (best-effort)
-if (fs.existsSync(prettier)) {
-    console.log("Formatting generated TypeScript exports...");
-    spawnSync(prettier, ["--write", "--print-width", "120", path.join(sharedDir, "dasm-helper"), path.join(sharedDir, "proxy-protocol"), path.join(sharedDir, "serial-helper")], {
-        stdio: "inherit",
-        shell: true, // .cmd files require shell:true on Windows
-    });
-}
+run(process.execPath, [syncTs, "--report-stale"]);
 
 // Ensure the rustup target is installed
 const targetCheck = spawnSync("rustup", ["target", "list", "--installed"], { cwd: rustDir, shell: false });
@@ -71,7 +64,7 @@ if (!installed.split("\n").some((l) => l.trim() === target)) {
 
 // Build
 console.log(`Building debug helper for target: ${target}`);
-run("cargo", ["build", "--bin", "mdbg", "--target", target]);
+run("cargo", ["build", "--bin", "mcu-debug-agent", "--target", target]);
 
 // Copy artifacts
 const srcBin = path.join(rustDir, "target", target, "debug", binName);

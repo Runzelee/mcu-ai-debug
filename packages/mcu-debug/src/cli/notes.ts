@@ -1,3 +1,18 @@
+// Copyright (c) 2026 MCU-Debug Authors.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import { apply_patch } from "jsonpatch";
 import fs from "node:fs";
 import path from "node:path";
@@ -57,7 +72,7 @@ export class NotesManager {
         }
         try {
             const mtime = fs.statSync(this.notesFile).mtimeMs;
-            const stuff = JSON.parse(fs.readFileSync(this.notesFile, 'utf-8'));
+            const stuff = JSON.parse(fs.readFileSync(this.notesFile, "utf-8"));
             if (!Array.isArray(stuff)) {
                 // Wrong shape: treat as empty, but still record the mtime so we do not decide the
                 // file has changed on every single patch from here on.
@@ -112,7 +127,7 @@ export class NotesManager {
             this.flushTimer = null;
             this.flushNow();
         }, NOTES_FLUSH_MS);
-        this.flushTimer.unref();    // never hold the process open for housekeeping
+        this.flushTimer.unref(); // never hold the process open for housekeeping
     }
 
     /**
@@ -151,7 +166,9 @@ export class NotesManager {
         } catch (err) {
             try {
                 fs.unlinkSync(tmp);
-            } catch { /* best effort */ }
+            } catch {
+                /* best effort */
+            }
             throw err;
         }
     }

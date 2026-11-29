@@ -28,7 +28,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: packages/mdbg
+          workspaces: packages/mcu-debug-agent
       - run: npm ci
       - run: node scripts/sync-versions.js --check
       - name: Verify release tag matches extension version
@@ -76,7 +76,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: packages/mdbg
+          workspaces: packages/mcu-debug-agent
           shared-key: release-${{ matrix.platform }}
 
       - name: Install Cross-compilation tools (Ubuntu)
@@ -95,13 +95,13 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: |
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          cd packages/mdbg
+          cd packages/mcu-debug-agent
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --bin mdbg --target "$target"
+            cargo build --release --bin mcu-debug-agent --target "$target"
           done
           mkdir -p ../mcu-debug/bin/darwin-arm64 ../mcu-debug/bin/darwin-x64
-          cp target/aarch64-apple-darwin/release/mdbg ../mcu-debug/bin/darwin-arm64/mdbg
-          cp target/x86_64-apple-darwin/release/mdbg ../mcu-debug/bin/darwin-x64/mdbg
+          cp target/aarch64-apple-darwin/release/mcu-debug-agent ../mcu-debug/bin/darwin-arm64/mcu-debug-agent
+          cp target/x86_64-apple-darwin/release/mcu-debug-agent ../mcu-debug/bin/darwin-x64/mcu-debug-agent
         env:
           CI: true
 
@@ -143,7 +143,7 @@ jobs:
           # Artifact uploads discard Unix executable bits. Missing artifacts must fail.
           cp -a bin-artifacts/binaries-linux-windows/. packages/mcu-debug/bin/
           cp -a bin-artifacts/binaries-darwin/. packages/mcu-debug/bin/
-          find packages/mcu-debug/bin -type f -name mdbg -exec chmod 755 {} +
+          find packages/mcu-debug/bin -type f -name mcu-debug-agent -exec chmod 755 {} +
 
       - name: Build, Package and Verify Unified VSIX
         run: npm run package:unified

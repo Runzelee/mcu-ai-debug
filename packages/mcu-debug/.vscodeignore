@@ -29,3 +29,4 @@ tmp/**
 **/*~
 bin/mdbg*
 bin/mcu-debug-helper*
+bin/mcu-debug-agent*

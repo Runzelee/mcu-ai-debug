@@ -47,7 +47,7 @@ export class LiveClientSession {
         public sessionId: string,
         public container: VariableContainer,
         public notifyMode: "always" | "onReady" = "always",
-    ) { }
+    ) {}
 }
 
 // Events emitted by LiveWatchMonitor: "started", "connected", "quit"
@@ -61,7 +61,7 @@ export class LiveWatchMonitor extends EventEmitter {
     protected memoryRequests: MemoryRequests;
     protected liveMonitorEnabled: boolean = false;
     protected handlingRequest: boolean = false;
-    protected disableConsoleMessages: boolean = true;      // We start out with Console as they are init. chatter with gdb
+    protected disableConsoleMessages: boolean = true; // We start out with Console as they are init. chatter with gdb
     constructor(public mainSession: GDBDebugSession) {
         super();
         this.gdbInstance = new GdbInstance();
@@ -76,9 +76,13 @@ export class LiveWatchMonitor extends EventEmitter {
         this.gdbInstance.debugFlags = this.debugFlags ?? this.gdbInstance.debugFlags ?? {};
         const exe = this.mainSession.gdbInstance.gdbPath;
         const args = this.mainSession.gdbInstance.gdbArgs;
+        // gdbCommands.push('interpreter-exec console "set debug remote 1"');
         gdbCommands.push('interpreter-exec console "set stack-cache off"');
         gdbCommands.push('interpreter-exec console "set remote interrupt-on-connect off"');
-        gdbCommands.push(...this.mainSession.getServerConnectCommands());
+        // Held apart from the rest: a failing init command may be survivable (an option this GDB build
+        // does not recognise, say), but a failing *connect* means live watch cannot work at all and
+        // everyone waiting on requestLiveCapability() has to be told. See the two loops below.
+        const connectCommands = this.mainSession.getServerConnectCommands();
         this.gdbInstance
             .start(exe, args, process.cwd(), [], false)
             .then(() => {
@@ -93,20 +97,28 @@ export class LiveWatchMonitor extends EventEmitter {
                         this.handleMsg(Stderr, `Error with command '${cmd}': ${err.toString()}\n`);
                     });
                 }
+                for (const cmd of connectCommands) {
+                    this.gdbInstance!.sendCommand(cmd).catch((err) => {
+                        this.handleMsg(Stderr, `Error with command '${cmd}': ${err.toString()}\n`);
+                        // Definitive, and it has to be said out loud. The process started, so the
+                        // `.catch` below never runs, and a refused connection produces no "connected"
+                        // event either -- so without this every waiter on requestLiveCapability()
+                        // stays pending for ever. That is precisely what a gdb-server refusing a
+                        // second GDB connection does, and with that call on the session's launch path
+                        // it hangs the whole session rather than disabling one feature.
+                        this.failConnection(err);
+                    });
+                }
             })
             .catch((err) => {
                 this.handleMsg(Stderr, `Could not start/initialize Live GDB process: ${err.toString()}\n`);
-                this.handleMsg(Stderr, `Live watch expressions will not work.\n`);
-                this.connectionState = "failed";
-                this.connectionError = err;
-                this.mainSession.sendEvent(this.newLiveConnectedEvent(false, err?.toString?.() ?? String(err)));
-                this.resolveConnectionWaiters(err);
+                this.failConnection(err);
             });
     }
 
     public async stop(): Promise<void> {
         this.stopTimer();
-        await this.quit().catch(() => { });
+        await this.quit().catch(() => {});
     }
 
     public enabled(): boolean {
@@ -117,7 +129,7 @@ export class LiveWatchMonitor extends EventEmitter {
         if (this.disableConsoleMessages && !this.debugFlags.anyFlags && type === Console) {
             return;
         }
-        const doPrint = (type !== Stdout || this.debugFlags.gdbTraces);
+        const doPrint = type !== Stdout || this.debugFlags.gdbTraces;
         if (doPrint) {
             this.mainSession.handleMsg(type, "LiveGDB: " + msg);
         }
@@ -152,6 +164,9 @@ export class LiveWatchMonitor extends EventEmitter {
 
     protected onStopped() {
         this.stopTimer();
+        if (this.liveMonitorEnabled === false) {
+            return;
+        }
         if (this.isUpdatingVariables) {
             this.updatePromise?.finally(() => {
                 this.updateVariables();
@@ -162,6 +177,9 @@ export class LiveWatchMonitor extends EventEmitter {
     }
 
     protected onRunning() {
+        if (this.liveMonitorEnabled === false) {
+            return;
+        }
         this.startTimer();
     }
 
@@ -262,6 +280,25 @@ export class LiveWatchMonitor extends EventEmitter {
     private connectionError: any;
     private connectionWaiters: Array<{ resolve: () => void; reject: (e: any) => void }> = [];
     private startInvoked = false;
+    /**
+     * Give up on the live connection, and tell everyone who is waiting.
+     *
+     * Every path that makes live watch unusable must come through here. Anything that leaves
+     * `connectionState` at `"pending"` with no `connected` event still to come strands every caller of
+     * `requestLiveCapability()` -- and since that call now sits on the session's launch path, a
+     * stranded promise is a session that never starts rather than a feature that quietly failed.
+     */
+    private failConnection(err: any) {
+        if (this.connectionState !== "pending") {
+            return; // Already settled, one way or the other.
+        }
+        this.connectionState = "failed";
+        this.connectionError = err;
+        this.handleMsg(Stderr, `Live watch expressions will not work.\n`);
+        this.mainSession.sendEvent(this.newLiveConnectedEvent(false, err?.toString?.() ?? String(err)));
+        this.resolveConnectionWaiters(err);
+    }
+
     private resolveConnectionWaiters(err?: any) {
         const waiters = this.connectionWaiters;
         this.connectionWaiters = [];
@@ -317,7 +354,11 @@ export class LiveWatchMonitor extends EventEmitter {
         } catch (e: any) {
             // Registration can routinely fail (gdb-server doesn't support live probes, or the connection
             // hasn't come up/failed yet) - not something the user needs a popup for.
-            this.handleErrResponse(response, `Error registering client: ${e.toString()}, Not connected to target\n`, false);
+            // Terse on purpose: when the live connection failed, the monitor reported the cause once
+            // already, and every client that registers afterwards would otherwise repeat it. The client
+            // needs to know it cannot have live watch, not why, a third time.
+            const why = this.connectionState === "failed" ? "live watch is not available for this session" : e.toString();
+            this.handleErrResponse(response, `Cannot register live-watch client: ${why}\n`, false);
         } finally {
             this.handlingRequest = false;
         }
@@ -362,7 +403,8 @@ export class LiveWatchMonitor extends EventEmitter {
     // Calling this will also enable caching for the future of the session
     private isUpdatingVariables: boolean = false;
     public updatePromise = Promise.resolve();
-    private pvrWriteUpdates: VarUpdateRecord[] = []; public async updateVariables(): Promise<void> {
+    private pvrWriteUpdates: VarUpdateRecord[] = [];
+    public async updateVariables(): Promise<void> {
         this.updatePromise = new Promise<void>(async (resolve) => {
             try {
                 this.isUpdatingVariables = true;
@@ -477,7 +519,7 @@ export class LiveWatchMonitor extends EventEmitter {
                 for (const [_clientId, session] of this.sessionsByClientId) {
                     if (session.container.numberOfGdbVariables() > 0) {
                         if (!this.isUpdatingVariables && !this.handlingRequest) {
-                            this.updateVariables().catch(() => { });
+                            this.updateVariables().catch(() => {});
                         }
                         break;
                     }
@@ -490,7 +532,7 @@ export class LiveWatchMonitor extends EventEmitter {
         const serverType = this.mainSession.args.servertype;
         if (!varObj.addressOf) {
             // Children may not have addressOf info yet, try to get it
-            await varObj.queryGdbVarInfo(this.gdbInstance).catch(() => { });
+            await varObj.queryGdbVarInfo(this.gdbInstance).catch(() => {});
         }
         const size = varObj.sizeof || 0;
         const isOk = varObj.addressOf && size > 0 && size <= 8 && varObj.editable;

@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const yauzl = require('yauzl');
 const targets = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-x64'];
-const binaryName = target => target.startsWith('win32-') ? 'mdbg.exe' : 'mdbg';
+const binaryName = target => target.startsWith('win32-') ? 'mcu-debug-agent.exe' : 'mcu-debug-agent';
 const requiredFiles = [
     'package.json', 'README.md', 'CHANGELOG.md',
     'dist/extension.js', 'dist/adapter.js', 'dist/mcu-debug-cli.js', 'dist/mcu-ai-debug-cli.js',
@@ -75,9 +75,9 @@ async function verifyVsix(file, target = 'unified') {
             assert.equal(entry.data.readUInt32LE(4), platform.endsWith('arm64') ? 0x0100000c : 0x01000007, `Wrong Mach-O architecture: ${name}`);
         }
     }
-    const binaries = [...entries.keys()].filter(name => /^extension\/bin\/[^/]+\/mdbg(?:\.exe)?$/.test(name));
+    const binaries = [...entries.keys()].filter(name => /^extension\/bin\/[^/]+\/mcu-debug-agent(?:\.exe)?$/.test(name));
     assert.equal(binaries.length, wanted.length, 'Unexpected platform helpers in VSIX');
-    assert(!entries.has('extension/bin/mdbg') && !entries.has('extension/bin/mdbg.exe'), 'Unqualified development helper must not ship');
+    assert(!entries.has('extension/bin/mcu-debug-agent') && !entries.has('extension/bin/mcu-debug-agent.exe'), 'Unqualified development helper must not ship');
     console.log(`Verified ${path.basename(file)}: ${packaged.version}, ${wanted.length} helper(s), CLI/Watch/Cockpit/skill runtime files complete.`);
 }
 module.exports = { verifyVsix, targets, binaryName };

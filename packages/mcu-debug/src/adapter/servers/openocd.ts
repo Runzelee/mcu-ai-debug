@@ -5,12 +5,16 @@ import {
     SWOConfigureEvent,
     createPortName,
     RTTServerHelper,
+    RTTConfiguration,
     genDownloadCommands,
     CTIAction,
     getGDBSWOInitCommands,
     SessionMode,
     TcpPortDef,
     TcpPortDefMap,
+    addSyncFileIfNeeded,
+    needsProxySync,
+    rttServerServes,
 } from "./common";
 import * as os from "os";
 import * as fs from "fs";
@@ -128,16 +132,9 @@ export class OpenOCDServerController extends EventEmitter implements GDBServerCo
 
     public rttCommands(): string[] {
         const commands: string[] = [];
-        const usingRtt = this.args.rttConfig.enabled && !this.args.rttConfig.useBuiltinRTT?.enabled;
-        if (usingRtt && this.args.pvtSessionMode !== SessionMode.Reset) {
+        if (rttServerServes(this.args.rttConfig) && this.args.pvtSessionMode !== SessionMode.Reset) {
             const cfg = this.args.rttConfig;
-            if (this.args.request === "launch" && cfg.clearSearch) {
-                // The RTT control block may contain a valid search string from a previous run
-                // and RTT ends up outputting garbage. Or, the server could read garbage and
-                // misconfigure itself. Following will clear the RTT header which
-                // will cause the server to wait for the server to actually be initialized
-                commands.push(`interpreter-exec console "monitor mwb ${cfg.address} 0 ${cfg.searchId?.length}"`);
-            }
+            commands.push(...RTTServerHelper.clearSearchCommands(this.args));
             commands.push(`interpreter-exec console "monitor rtt setup ${cfg.address} ${cfg.searchSize} {${cfg.searchId}}"`);
             if ((cfg.polling_interval ?? 0) > 0) {
                 commands.push(`interpreter-exec console "monitor rtt polling_interval ${cfg.polling_interval}"`);
@@ -204,12 +201,11 @@ export class OpenOCDServerController extends EventEmitter implements GDBServerCo
     public serverArguments(): string[] {
         let serverargs: string[] = [];
         let helpers = `${this.args.extensionPath}/support/openocd-helpers.tcl`;
-        if (typeof this.args.hostConfig === "object" && this.args.hostConfig?.enabled) {
-            const remoteHelpers = "./mcu-debug/support/openocd-helpers.tcl";
-            this.args.hostConfig.syncFiles = this.args.hostConfig.syncFiles || [];
-            this.args.hostConfig.syncFiles.push({ local: helpers, remote: remoteHelpers });
+        const remoteHelpers = "./mcu-debug/support/openocd-helpers.tcl";
+        addSyncFileIfNeeded(this.args, helpers, remoteHelpers);
+        if (needsProxySync(this.args.hostConfig)) {
             helpers = remoteHelpers;
-            if (this.args.searchDir.length === 0) {
+            if (!Array.isArray(this.args.searchDir) || this.args.searchDir.length === 0) {
                 this.args.searchDir = ["."];
             } else if (!this.args.searchDir.includes(".")) {
                 this.args.searchDir.unshift(".");
@@ -279,7 +275,7 @@ export class OpenOCDServerController extends EventEmitter implements GDBServerCo
         return /Listening on port \d+ for gdb connections?/i;
     }
 
-    public serverLaunchStarted(): void { }
+    public serverLaunchStarted(): void {}
 
     public serverLaunchCompleted(): void {
         if (this.args.swoConfig.enabled) {
@@ -328,7 +324,7 @@ export class OpenOCDServerController extends EventEmitter implements GDBServerCo
     // established an RTT TCP port already
     private readonly rttSearchStr = "Control block found at";
     public rttPoll(): void {
-        if (!this.args.rttConfig.enabled || this.args.rttConfig.useBuiltinRTT?.enabled) {
+        if (!rttServerServes(this.args.rttConfig)) {
             return;
         }
         OpenOCDLog("RTT Poll requested");

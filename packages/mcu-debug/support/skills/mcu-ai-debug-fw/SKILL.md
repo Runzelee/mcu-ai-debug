@@ -13,7 +13,7 @@ metadata:
 
 ## MCU AI Debug CLI fork: session selection and panel policy
 
-The public executable in this fork is `mcu-ai-debug`, installed at `~/.mcu-debug/bin/mcu-ai-debug` (`mcu-ai-debug.cmd` on Windows). The native `mdbg` is an implementation detail.
+The public executable in this fork is `mcu-ai-debug`, installed at `~/.mcu-debug/bin/mcu-ai-debug` (`mcu-ai-debug.cmd` on Windows). The native `mcu-debug-agent` is an implementation detail.
 
 Before connecting, run `mcu-ai-debug sessions --json`. Match the user's workspace, VS Code window, configuration and session kind, then connect using `mcu-ai-debug attach --session <id>`. Never silently select among multiple matching sessions. The selected ID stays fixed until disconnected. F5 sessions share the IDE's main GDB. Closing attach stdin disconnects only this client; `exit` explicitly ends the target session.
 
@@ -272,6 +272,7 @@ Full source list:
 * `source: "USER-REQUEST"` ➡️ a message the human typed to you, as `!!ai <text>` at their keyboard — the mirror of your `!!AI-REQUEST:`. The `!!ai` is already stripped, so the `message` is their words alone. **Treat it as addressed to you and answer it**; it is not session telemetry and it will not repeat. Only that explicit command produces one, so it is a message meant for you rather than a meta-command that went astray.
 * `source: "user-input"` ➡️ Echoes what the user typed
 * `source: "socket-input"` ➡️ Echoes what came over the socket, presumably from AI
+* `source: "script-input"` ➡️ Echoes a line run from the `--script` file
 * `source: "RTT"` ➡️ Live RTT print statements containing application telemetry
 * `source: "serial"` ➡️ Live UART/serial print statements containing application telemetry
 
