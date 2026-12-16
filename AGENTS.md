@@ -9,7 +9,7 @@ This file captures architectural facts that are not obvious from reading the cod
 | Document                                                       | What it covers                                                                                                    |
 | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | [docs-internal/Proxy-Plan.md](docs-internal/Proxy-Plan.md)     | Definitive topology for remote probe support — two scenarios, terminology, Funnel Protocol                        |
-| [docs-internal/ARCHITECTURE.md](docs-internal/ARCHITECTURE.md) | High-level architecture; may have drifted from current implementation in details, but the overall arch is correct |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | High-level architecture; may have drifted from current implementation in details, but the overall arch is correct |
 | [docs/rtt.md](docs/rtt.md)                                     | RTT implementation — this project's approach is a superset of the standard gdb-server model                       |
 
 ---
@@ -33,11 +33,11 @@ The debug adapter is **not** a single TypeScript process. It has three cooperati
 
 1. **TypeScript DA** (`packages/mcu-debug/src/adapter/`) — The DAP server. Talks to VS Code, manages sessions, orchestrates GDB via stdio.
 
-2. **`da_helper`** (Rust, `packages/mdbg/src/da_helper/`) — A Rust binary invoked by the TS DA as a subprocess. Responsible for ELF parsing, symbol table lookup, and disassembly (via objdump + Capstone). The TS side does **not** parse ELF directly. Any feature that requires symbol information goes through this helper.
+2. **`da_helper`** (Rust, `packages/mcu-debug-agent/src/da_helper/`) — A Rust binary invoked by the TS DA as a subprocess. Responsible for ELF parsing, symbol table lookup, and disassembly (via objdump + Capstone). The TS side does **not** parse ELF directly. Any feature that requires symbol information goes through this helper.
 
-3. **Proxy client** (`packages/mdbg/src/proxy_helper/`) — Also Rust. Implements the client side of the Funnel Protocol for reaching a Probe Agent on a remote/host machine. Used when the probe is not accessible directly from the DA process (WSL, Dev Container, or LAB topology).
+3. **Proxy client** (`packages/mcu-debug-agent/src/proxy_helper/`) — Also Rust. Implements the client side of the Funnel Protocol for reaching a Probe Agent on a remote/host machine. Used when the probe is not accessible directly from the DA process (WSL, Dev Container, or LAB topology).
 
-The `mdbg` binary is a single Rust binary with subcommands (`da-helper`, `proxy`, …). Do not assume these are separate binaries.
+The `mcu-debug-agent` binary is a single Rust binary with subcommands (`da-helper`, `proxy`, …). Do not assume these are separate binaries.
 
 ---
 
@@ -57,7 +57,7 @@ There are two distinct scenarios. See [Proxy-Plan.md](docs-internal/Proxy-Plan.m
 - The DA sees "ghost ports" on `127.0.0.1` that tunnel through to the lab server's Probe Agent.
 - No inbound firewall rules are needed on the lab server.
 
-**Probe Agent** (`mdbg proxy`) always runs on the machine physically attached to the probe. It manages gdb-server lifecycle and implements the Funnel Protocol.
+**Probe Agent** (`mcu-debug-agent proxy`) always runs on the machine physically attached to the probe. It manages gdb-server lifecycle and implements the Funnel Protocol.
 
 ---
 
@@ -109,12 +109,10 @@ This project supports RTT in two ways. Most other debuggers only support the fir
 - gdb-server (OpenOCD, JLink, etc.) handles RTT polling and exposes TCP ports.
 - Limitations: JLink allows only one channel; OpenOCD requires manual polling or a breakpoint to start RTT.
 
-**Alternate mode (GDB memory I/O)**
-- The DA uses GDB to directly read/write the RTT control block in target memory.
-- Bypasses the gdb-server for RTT data entirely.
-- Supports up to 16 bidirectional RTT channels.
-- Has an optional per-channel **pre-decoder** pipeline (e.g., `defmt-print` for Rust's defmt format).
-- Performance bottleneck is the SWD interface, not the memory I/O round-trip; polling at 40 Hz is practical.
+**Built-in mode (target memory I/O)**
+- The default Rust engine reads and writes RTT through the Probe Agent's GDB RSP multiplexer.
+- The TypeScript engine uses the DA's GDB memory I/O. It is also the automatic fallback when the Agent or multiplexer is unavailable.
+- Both engines support multiple bidirectional RTT channels and optional pre-decoders such as `defmt-print`.
 
 When making changes that touch RTT, determine which mode is in play. Do not assume the gdb-server TCP path is the only one.
 
@@ -131,7 +129,7 @@ This debugger has a **push/subscription model for variable values** that is not 
 ```text
 packages/
   mcu-debug/            # VS Code extension (TypeScript) — DAP server + UI
-  mdbg/                 # Rust binary — da_helper + proxy_helper subcommands
+  mcu-debug-agent/      # Rust binary — da_helper + proxy_helper subcommands
   mcu-debug-proxy/      # Proxy-related extension packaging
   shared/               # Shared TypeScript types and protocol definitions
   shared/proxy-protocol # GENERATED files by ts_rs. DO NOT EDIT
@@ -141,7 +139,7 @@ packages/
 
 Some directories in the `packages/shared` dir. are generated files and the script `scripts/build-binaries.sh` contains the code to generate and prettify them
 
-The `mdbg` binary is pre-built and checked in under `packages/mcu-debug/bin/` and `packages/mcu-debug-proxy/bin` for each platform. It is also built locally via the `Build Helper` task.
+The `mcu-debug-agent` binary is built into `packages/mcu-debug/bin/` (and mirrored to `packages/mcu-debug-proxy/bin/`); both are gitignored. It is also built locally via the `Build Helper` task.
 
 ## Building
 
@@ -149,43 +147,39 @@ The `mdbg` binary is pre-built and checked in under `packages/mcu-debug/bin/` an
 | ---------------------- | ------------------------- |
 | Rust only build (dev)  | npm run build:rust:dev   |
 | Rust only build (prod) | npm run build:rust:prod  |
-| Compile all (dev)      | npm run compile          |
-| Compile all (prod)     | npm run package          |
+| Build all (dev)        | npm run compile          |
+| Build all (prod)       | npm run build            |
+| Package the fork VSIX     | npm run package          |
 
-prod - production builds builds all OSes and archictures (optimized and stripped)
-dev  - development builds builds just the current OS+arch for
+The words mean the same thing in every package:
+
+- `compile` — development: Rust for the host only (debug), unminified bundles.
+- `build` — production: Rust for all OSes and architectures (release), minified bundles.
+- `package` — builds and verifies a host-platform VSIX for MCU AI Debug.
+- `package:unified` — builds the fork VSIX from the five prebuilt agents used in release CI.
+
+`vscode:prepublish` compiles `shared` and the production TypeScript bundle. The root
+packaging commands build or verify the native agent before invoking `vsce package`.
 
 `npm run build:rust:dev` / `build:rust:prod` (runnable from the repo root) delegate to
 `packages/mcu-debug`'s scripts of the same name, which wrap `./scripts/build-binaries.sh dev|prod`:
 they regenerate the ts-rs TypeScript bindings, **format them with prettier**, then build the
-`mdbg` Rust binary (host-only for dev, all platforms for prod). This is the fast, Rust-only path.
+`mcu-debug-agent` Rust binary (host-only for dev, all platforms for prod). This is the fast, Rust-only path.
 
 `npm run build` (root) is a full production build across every workspace — all Rust targets,
 manifest generation, the cockpit webview, esbuild bundling of the extension — and is much
 heavier than a Rust-only build. Reach for `npm run build:rust:dev`/`build:rust:prod` instead
 when you only touched Rust code.
 
-**How to apply:** When Rust structs change, prefer `npm run build:rust:dev` to regenerate and
-reformat the generated TS files in one step. For tests, use **`npm run test:rust`** (not bare
-`cargo test`): it wraps the suite and runs the same prettier pass afterwards, so a test run
-never leaves whitespace-only churn behind. Note the print width is **120**, deliberately
-narrower than the project's 200 — formatting these files with the default collapses the
-generated type literals onto one line and *creates* drift rather than removing it.
+**How to apply:** When Rust structs change, run `npm run build:rust:dev` or **`npm run test:rust`**
+(not bare `cargo test`) to update the generated TS files in `packages/shared`.
 
-If you instead run the underlying cargo tests directly for speed:
-
-```bash
-  cd packages/mdbg && cargo test --lib da_helper::helper_requests::tests::ensure_ts_exports --quiet
-  cd packages/mdbg && cargo test --lib proxy_helper::proxy_server::tests::ensure_ts_exports --quiet
-```
-
-this regenerates the files but **skips the prettier pass**. The raw ts-rs output differs
-cosmetically from the committed (prettier-formatted) files in
-`packages/shared/{dasm-helper,proxy-protocol,serial-helper}`, so `git diff` will show noisy
-whitespace-only changes there that aren't real edits — before treating them as something to fix
-or commit, check whether they're just this formatting drift (`git checkout -- packages/shared/...`
-to discard, or run prettier to match: `node_modules/.bin/prettier --write --print-width 120
-packages/shared/dasm-helper packages/shared/proxy-protocol packages/shared/serial-helper`).
+ts-rs never writes those files directly. `TS_RS_EXPORT_DIR` (in `packages/mcu-debug-agent/.cargo/config.toml`)
+points at a staging dir, `packages/mcu-debug-agent/target/ts-rs`, and `scripts/sync-ts-exports.js` formats the
+staged files with prettier (width **120**, deliberately narrower than the project's 200) and writes
+only the ones whose content changed. Both npm commands run that sync; a bare `cargo test` does not.
+So a bare `cargo test` is harmless — it leaves `packages/shared` alone — but after a Rust type
+change it also leaves the TS side stale, and the TS type-check will not see the change.
 
 There is no `npm run build:types` — an earlier version of this repo had one, but it was leftover
 from a defunct Go-based codegen pipeline (`packages/proxy-server` + `tygo`) that no longer exists,
@@ -195,7 +189,7 @@ for a Rust-only build instead.
 ## Rust formatting
 
 > **Temporary (as of 2026-08-14): the crate is not currently fully formatted.** `max_width` was
-> raised to 120 in `packages/mdbg/rustfmt.toml` recently and the tree has not been reformatted
+> raised to 120 in `packages/mcu-debug-agent/rustfmt.toml` recently and the tree has not been reformatted
 > since, so `npm run fmt:rust:check` reports ~108 diff sites in already-committed code across
 > ~24 files nobody is working on. Until a one-off "format the world" commit lands, **running
 > `npm run fmt:rust` rewrites all of them** and buries your change in hundreds of lines of
@@ -205,7 +199,7 @@ for a Rust-only build instead.
 `npm run fmt:rust:check` reports without writing, and is what CI should use.
 
 **How to apply:** don't run `npm run fmt:rust` for an ordinary change. Match the surrounding
-style by hand (`max_width = 120`, set in `packages/mdbg/rustfmt.toml`), then confirm you added no
+style by hand (`max_width = 120`, set in `packages/mcu-debug-agent/rustfmt.toml`), then confirm you added no
 new violations:
 
 ```sh
@@ -229,9 +223,14 @@ part of the compiler. This repo surfaces clippy in three places, all running the
   violations show up live as you type, the same as any other diagnostic.
 - **Manual**: `npm run lint:rust` from the repo root, or the "rust: cargo clippy" VS Code task
   (Run Task), runs it on demand.
-- **CI**: `.github/workflows/rust-ci.yml` runs `npm run test:rust` and `npm run lint:rust` on every
-  push/PR — the identical commands available locally, so a CI failure is always reproducible on a
-  laptop without needing to guess what CI is actually doing.
+- **CI**: the `rust` job in `.github/workflows/ci.yml` runs `npm run test:rust` and `npm run lint:rust` on every
+  push/PR (a parallel `ts` job checks shared exports, runs unit tests and type-checks both extensions and Cockpit) — the
+  identical commands available locally, so a CI failure is always reproducible on a laptop
+  without needing to guess what CI is actually doing.
+- **Pre-push hook**: `scripts/git-hooks/pre-push` runs the Rust and TS suites before every push,
+  and fails if the ts-rs generated TS in `packages/shared` is out of date (it checks rather than
+  syncs, so a push never goes out without the regenerated files). Not installed by cloning —
+  run `npm run hooks:install` once per clone; it leaves the Git LFS hooks in place.
 
 **How to apply:** if you add or change Rust code, run `npm run lint:rust` (or trust the live
 rust-analyzer diagnostics) before considering the change done — don't rely on CI to catch it first.
@@ -268,11 +267,11 @@ reason, and an AI agent matching on the documented `Reason - ` never matched.
 
 **Do not edit the `version` field in any `package.json` or `Cargo.toml`.** Three files carry a
 version and they must agree — `packages/mcu-debug/package.json`,
-`packages/mcu-debug-proxy/package.json`, and `packages/mdbg/Cargo.toml`. The fork extension, companion development package and native runtime stay aligned.
+`packages/mcu-debug-proxy/package.json`, and `packages/mcu-debug-agent/Cargo.toml`. The fork extension, companion development package and native runtime stay aligned.
 Fork releases publish only the fork-owned VSIX; the shared version check still refuses drift.
 
 **Lockstep is doing real work, not bookkeeping.** It is what lets the wire types between the two
-extensions — and between them and `mdbg` — have no compatibility story at all: matched versions
+extensions — and between them and `mcu-debug-agent` — have no compatibility story at all: matched versions
 mean both ends always agree, so no struct is versioned, no field is negotiated, and nothing has
 to stay readable by an older peer. Per-struct versioning and a compatibility matrix are the
 eventual answer, deliberately deferred until the protocol has settled; adopting them now would
@@ -291,7 +290,7 @@ see [docs/upstream-porting-2026-10.md](docs/upstream-porting-2026-10.md).
 
 ## Types crossing the Rust/TS boundary: authored in Rust, generated to TS
 
-**Any type that travels between `mdbg` and TypeScript is defined in Rust and translated by
+**Any type that travels between `mcu-debug-agent` and TypeScript is defined in Rust and translated by
 ts-rs. Never hand-write the TypeScript side.** One definition, one source of truth.
 
 The reason this rule needs stating is that breaking it does not fail any build. The wire is
@@ -307,13 +306,14 @@ type turns that into a compile error in the editor instead.
    types do not implement `TS`.
 2. Register it in the relevant `ensure_ts_exports` test
    (`proxy_helper/proxy_server/tests.rs` or `da_helper/helper_requests.rs`). Nothing is
-   generated by the derive alone; these tests are what write the files.
-3. Run **`npm run test:rust`**. That is the postprocess: it runs the exports *and* reformats
-   them with prettier at width 120. A bare `cargo test` regenerates them in raw ts-rs style and
-   leaves a dozen whitespace-only diffs that look like real edits. (`ts-rs --format` is
-   deliberately unused — it is a different formatter and fights this one.) It also has to run
+   generated by the derive alone outside a full test run: the derive adds a per-type test, but
+   `build:rust:*` runs only these two tests, so an unregistered type is never refreshed there.
+   `npm run test:rust` (unfiltered) warns about any `packages/shared` file nothing generated.
+3. Run **`npm run test:rust`**. A bare `cargo test` only writes the staging dir; the script
+   then syncs it into `packages/shared`, prettier-formatted at width 120. (`ts-rs --format` is
+   deliberately unused — it is dprint, a different formatter, and fights this one.) It also has to run
    from the crate directory, which the script does; from the repo root the bindings land in
-   `packages/mdbg/bindings/` instead and the shared types are silently never updated.
+   `packages/mcu-debug-agent/bindings/` instead, and the sync fails saying nothing was staged.
 4. Import by path: `import { StatusInfo } from "@mcu-debug/shared/proxy-protocol/StatusInfo";`
    There is no barrel file.
 

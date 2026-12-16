@@ -67,7 +67,7 @@ export interface ProxyLaunchResults {
     bindErrors: string[] | null;
     /**
      * Version of the proxy daemon we are actually talking to -- NOT necessarily the version of
-     * the binary we just launched. `mdbg proxy` is a singleton: launching it may reuse a daemon
+     * the binary we just launched. `mcu-debug-agent proxy` is a singleton: launching it may reuse a daemon
      * an older extension started, and on that path it reports the *running* proxy's version.
      *
      * So this is the only way a caller can tell "my upgrade took effect" from "I am still
@@ -75,6 +75,16 @@ export interface ProxyLaunchResults {
      * answered, or the launch failed.
      */
     version?: string;
+    /**
+     * Which *build* of `version` is answering: short commit hash, plus `+dirty`.
+     *
+     * The field `version` cannot answer "did my rebuild take effect", because every build between
+     * two releases reports the same string -- which is exactly when a reused daemon is most likely.
+     * A daemon started before a rebuild reports the same `version` and a different `build`.
+     *
+     * Undefined from a proxy predating the field, or from one built with no git available.
+     */
+    build?: string;
     /** PID of the daemon serving us. Same caveat as `version`: it may be a reused daemon. */
     pid?: number;
     /** Set when ProxyLaunchPolicy.reverseTunnelSshHost was provided.
@@ -291,7 +301,7 @@ export function getWslGatewayIp(): string | null {
 export function openRemoteUri(targetUri: string) {
     // const isWsl = process.platform === 'linux' && fs.readFileSync('/proc/version', 'utf8').toLowerCase().includes('microsoft');
     const isWsl = !!process.env.WSL_DISTRO_NAME;
-    const isDocker = fs.existsSync('/.dockerenv');
+    const isDocker = fs.existsSync("/.dockerenv");
 
     // 1. Handle WSL (Direct host interop via cmd.exe)
     if (isWsl) {
@@ -311,9 +321,9 @@ export function openRemoteUri(targetUri: string) {
     }
     // 3. Handle Native Environments (Non-remote Mac/Windows/Linux)
     else {
-        if (process.platform === 'win32') {
+        if (process.platform === "win32") {
             exec(`start "" "${targetUri}"`);
-        } else if (process.platform === 'darwin') {
+        } else if (process.platform === "darwin") {
             exec(`open "${targetUri}"`);
         } else {
             exec(`xdg-open "${targetUri}"`);

@@ -1,13 +1,29 @@
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-import { createConsoleTransport, createCustomTransport, createGitIgnore, CustomTransport, logger } from '../common/logger';
+// Copyright (c) 2026 MCU-Debug Authors.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { createConsoleTransport, createCustomTransport, createGitIgnore, CustomTransport, logger } from "../common/logger";
 import { CliArgs } from "./cli-options";
-import { CLIConfigLoader } from './cli-config-loader';
-import { CliAdapter } from './cli-adapter';
-import { setHostAdapter } from '../common/host-adapter';
-import { CliSessionDriver } from './cli-driver';
-import { setDevelopmentModeEnvVars } from '@mcu-debug/shared';
-import { CLI_DEV_ENV } from '../analytics/telemetry-core';
+import { CLIConfigLoader } from "./cli-config-loader";
+import { CliAdapter } from "./cli-adapter";
+import { setHostAdapter } from "../common/host-adapter";
+import { CliSessionDriver } from "./cli-driver";
+import { setDevelopmentModeEnvVars } from "@mcu-debug/shared";
+import { CLI_DEV_ENV } from "../analytics/telemetry-core";
+import { AGENT_DEBUG_FLAGS } from "../adapter/servers/common";
 
 /**
  * How much of `.mcu-debug/archive/` to keep. Two caps because either one alone fails: a count
@@ -28,8 +44,8 @@ function archivePathFor(transport: CustomTransport): string {
 
 /** Everything the CLI keeps under the workspace, in one place. */
 function cliPaths() {
-    const base = path.join(process.cwd(), '.mcu-debug');
-    return { base, defaultLog: path.join(base, 'cli.log'), archiveDir: path.join(base, 'archive') };
+    const base = path.join(process.cwd(), ".mcu-debug");
+    return { base, defaultLog: path.join(base, "cli.log"), archiveDir: path.join(base, "archive") };
 }
 
 /**
@@ -53,9 +69,9 @@ function createInitialTransports(cliArgs: CliArgs, consoleLogLevel: string): Cus
         cliArgs.logFile = paths.defaultLog;
         customTransport.usingDefaultLogFile = cliArgs.logFile;
     }
-    customTransport.replaceStream('', cliArgs.logFile);
+    customTransport.replaceStream("", cliArgs.logFile);
 
-    customTransport.replaceStream('', archivePathFor(customTransport));
+    customTransport.replaceStream("", archivePathFor(customTransport));
 
     // Write the .gitignore here rather than from the pruning pass below. Pruning is deferred and
     // never runs for a short invocation -- `--dump-config`, a bad argument -- but those still
@@ -76,11 +92,11 @@ function createInitialTransports(cliArgs: CliArgs, consoleLogLevel: string): Cus
  * the logger, and `<ts>-notes.json` written by NotesManager when the session records anything.
  */
 function archiveSessionOf(name: string): string | undefined {
-    if (name.endsWith('-notes.json')) {
-        return name.slice(0, -'-notes.json'.length);
+    if (name.endsWith("-notes.json")) {
+        return name.slice(0, -"-notes.json".length);
     }
-    if (name.endsWith('.log')) {
-        return name.slice(0, -'.log'.length);
+    if (name.endsWith(".log")) {
+        return name.slice(0, -".log".length);
     }
     return undefined;
 }
@@ -105,14 +121,14 @@ async function pruneArchive(archiveDir: string, currentSession: string): Promise
     try {
         entries = await fs.promises.readdir(archiveDir);
     } catch {
-        return;     // no archive yet, or not readable
+        return; // no archive yet, or not readable
     }
 
     const bySession = new Map<string, string[]>();
     for (const name of entries) {
         const key = archiveSessionOf(name);
         if (!key) {
-            continue;   // not ours -- never delete something we did not write
+            continue; // not ours -- never delete something we did not write
         }
         const group = bySession.get(key);
         if (group) {
@@ -127,7 +143,7 @@ async function pruneArchive(archiveDir: string, currentSession: string): Promise
     for (const key of [...bySession.keys()].sort().reverse()) {
         const names = bySession.get(key)!;
         sessions++;
-        for (const name of names.filter((n) => n.endsWith('.log'))) {
+        for (const name of names.filter((n) => n.endsWith(".log"))) {
             try {
                 bytes += (await fs.promises.stat(path.join(archiveDir, name))).size;
             } catch {
@@ -135,7 +151,7 @@ async function pruneArchive(archiveDir: string, currentSession: string): Promise
             }
         }
         if (key === currentSession) {
-            continue;   // the session still writing
+            continue; // the session still writing
         }
         if (sessions <= ARCHIVE_KEEP_SESSIONS && bytes <= ARCHIVE_KEEP_BYTES) {
             continue;
@@ -160,7 +176,7 @@ export function validateCliArgs(args: CliArgs): boolean {
 
 function isDevVersion(): boolean {
     const dir = __dirname;
-    if (fs.existsSync(path.join(dir, '..', '..', '..', 'packages', 'mcu-debug'))) {
+    if (fs.existsSync(path.join(dir, "..", "..", "..", "packages", "mcu-debug"))) {
         return true;
     }
     return false;
@@ -168,27 +184,24 @@ function isDevVersion(): boolean {
 
 async function main() {
     const { cliArgs } = await import("./cli-options");
-    const customTransport = createInitialTransports(cliArgs, cliArgs.debug ? 'debug' : 'info');
-    const devVersion = isDevVersion();
-    if (devVersion) {
+    const customTransport = createInitialTransports(cliArgs, cliArgs.debug ? "debug" : "info");
+    if (isDevVersion()) {
+        logger.debug("Running in development version");
         setDevelopmentModeEnvVars();
         process.env[CLI_DEV_ENV] = "1"; // so parked telemetry is tagged `development`
     }
-    if (devVersion) {
-        logger.debug("Running in development version");
-    }
-
     // Housekeeping, out of the way of starting a session. unref() so a short-lived invocation is
     // never held open waiting for it -- skipping a prune costs nothing, delaying an exit does.
     setTimeout(() => {
-        void pruneArchive(cliPaths().archiveDir, customTransport.timeCreated)
-            .catch(() => { /* housekeeping is never worth an error */ });
+        void pruneArchive(cliPaths().archiveDir, customTransport.timeCreated).catch(() => {
+            /* housekeeping is never worth an error */
+        });
     }, 5000).unref();
 
     if (!validateCliArgs(cliArgs)) {
         process.exit(1);
     }
-    logger.debug("Args: " + process.argv.join(' '));
+    logger.debug("Args: " + process.argv.join(" "));
     const adapter = new CliAdapter(cliArgs);
     setHostAdapter(adapter);
     const configLoader = new CLIConfigLoader(cliArgs, logger, false);
@@ -205,17 +218,18 @@ async function main() {
                 continue;
             }
             const val = (config.debugFlags as any)[flag];
-            if (val === true) {
+            // Agent-side flags do not make us verbose; same rule as `anyFlags` in gdb-session.
+            if (val === true && !(AGENT_DEBUG_FLAGS as readonly string[]).includes(flag)) {
                 debugFlagEnabled = true;
-                logger.level = 'debug';
+                logger.level = "debug";
                 logger.debug(`Debug flag enabled: ${flag}`);
             }
         }
     }
 
     if (cliArgs.dumpConfig || debugFlagEnabled) {
-        logger.info("Dumping resolved configuration:", { source: 'DA' });
-        logger.info(JSON.stringify(config, null, 2), { source: 'DA' });
+        logger.info("Dumping resolved configuration:", { source: "DA" });
+        logger.info(JSON.stringify(config, null, 2), { source: "DA" });
         if (cliArgs.dumpConfig) {
             process.exit(0);
         }
@@ -232,7 +246,7 @@ process.on("uncaughtException", (err) => {
 });
 
 process.on("unhandledRejection", (reason: any, promise: Promise<any>) => {
-    const detail = reason instanceof Error && reason.stack ? reason.stack : reason?.toString() ?? String(reason);
+    const detail = reason instanceof Error && reason.stack ? reason.stack : (reason?.toString() ?? String(reason));
     logger.error("Unhandled Rejection: " + detail + " promise: " + promise.toString());
 });
 

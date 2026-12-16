@@ -1,3 +1,18 @@
+// Copyright (c) 2026 MCU-Debug Authors.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import { randomUUID } from "node:crypto";
 import { SessionRegistry, AISessionRecord } from "../common/session-registry";
 import { sendToStream } from "../common/send-to-stream";
@@ -7,7 +22,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import find from "find-process";
-import { ConfigurationArguments, RTTConsoleDecoderOpts } from "../adapter/servers/common";
+import { ConfigurationArguments, CustomFrameSelectedEvent, RTTConsoleDecoderOpts } from "../adapter/servers/common";
 import { CLISessionType, IDebugConfiguration, IDebugSession, IHostAdapter } from "../common/host-adapter";
 import { CustomTransport, logger } from "../common/logger";
 import { GDBDebugSession } from "../adapter/gdb-session";
@@ -22,6 +37,10 @@ import { CliAdapter } from "./cli-adapter";
 import { generateNonce, LineSplitter } from "@mcu-debug/shared";
 import { NotesManager } from "./notes";
 import { CliTelemetry } from "../analytics/telemetry-cli";
+import { CliLiveWatchProvider } from "./cli-live-watch";
+import { CliWatchProvider } from "./cli-watch";
+import { WatchStore } from "./cli-watch-store";
+import { EventEmitter } from "node:stream";
 
 /**
  * We are the driver for the gdb-session. It is like we are VSCode asking the DebugAdapter to do something
@@ -48,7 +67,16 @@ import { CliTelemetry } from "../analytics/telemetry-cli";
  * We track in-flight request promises in pendingRequests keyed by seq so we can await each step.
  */
 
-export class CliSessionDriver {
+/** Where a line of input came from. Interactive-ness is separate: that is `isTTY`, and only for stdin. */
+type InputSource = "stdin" | "socket" | "script";
+interface QueuedLine {
+    line: string;
+    source: InputSource;
+}
+
+// Events
+export type CliSessionDriverEvents = "stateChanged";
+export class CliSessionDriver extends EventEmitter {
     private session: GDBDebugSession | null = null;
     private rl: readline.Interface | null = null;
     private inRedraw = false;
@@ -68,7 +96,22 @@ export class CliSessionDriver {
     private history: string[] = [];
     private isPaused = false;
     private isInternalClose = false; // to distinguish user-initiated vs DA-initiated session close
+    // Input queue: see submitLine()
+    private inputQueue: QueuedLine[] = [];
+    private draining = false;
+    private inputOpen = false; // closed until the session has settled (see openInputWhenSettled), and again during a restart
+    private configDoneSeen = false;
+    private postInitializedSeen = false;
+    private stopCount = 0; // number of `stopped` events so far, so a batch can wait for the next one
+    private stopWaiters: Array<() => void> = [];
+    private stdinEnded = false;
+    private scriptQueued = false;
+    private batchAborted = false;
+    private batchFinished = false;
+    private exitCode = 0;
     private serialManager = new SerialPortManager();
+    private registryRecord?: AISessionRecord;
+    private readonly manualUiClients = new Set<net.Socket>();
     public debugSession: CDebugSession | null = null;
     public status: CLISessionType = "not-started";
     public bkptSaveFile: string | null = null; // used for restart command to save/restore breakpoints across a full teardown
@@ -81,21 +124,34 @@ export class CliSessionDriver {
     private socketPromise: Promise<void> = Promise.resolve(); // used to wait for socket connections
     private serverClients = new Set<net.Socket>();
     private server: net.Server | null = null;
-    private registryRecord?: AISessionRecord;
-    private readonly manualUiClients = new Set<net.Socket>();
     private socketPath: string | null = null;
     private rtts: CLIRTTTerminal[] = [];
+    // One pair per DA session: created in startSession(), disposed by doRestart(), which tears the DA
+    // (and both GDBs) down. Null before the first session.
+    private liveWatchProvider: CliLiveWatchProvider | null = null;
+    private watchProvider: CliWatchProvider | null = null;
+    /**
+     * Watch output still being produced: at a stop, or after the user selected another frame. Every
+     * command awaits it before running, so a batch's next command prints after that output.
+     */
+    private watchUpdates: Promise<void> = Promise.resolve();
 
-    constructor(private cliArgs: any, private customTransport: CustomTransport, private adapter: IHostAdapter, private config: ConfigurationArguments) {
+    constructor(
+        private cliArgs: any,
+        private customTransport: CustomTransport,
+        private adapter: IHostAdapter,
+        private config: ConfigurationArguments,
+    ) {
+        super();
         // Initialize session driver
-        this.gdbLogger = logger.child({ source: 'GDB', isConsole: true });
-        this.stdoutLogger = logger.child({ source: 'DA', isConsole: true });
-        this.stderrLogger = logger.child({ source: 'DA', color: 'red', isConsole: true });
-        this.mcuStderrLogger = logger.child({ source: 'DA', color: 'red', isConsole: true });
-        this.mcuStdoutLogger = logger.child({ source: 'DA', color: 'yellow', isConsole: true });
-        this.gdbMiLogger = logger.child({ source: 'GDB-MI', isConsole: true, color: 'blue.dim' });
-        this.gdbServerLogger = logger.child({ source: 'GDB-SERVER', isConsole: true, color: 'cyan' });
-        this.optionalInfo = logger.child({ source: 'DA', skipConsole: cliArgs.debug ? false : true });
+        this.gdbLogger = logger.child({ source: "GDB", isConsole: true });
+        this.stdoutLogger = logger.child({ source: "DA", isConsole: true });
+        this.stderrLogger = logger.child({ source: "DA", color: "red", isConsole: true });
+        this.mcuStderrLogger = logger.child({ source: "DA", color: "red", isConsole: true });
+        this.mcuStdoutLogger = logger.child({ source: "DA", color: "yellow", isConsole: true });
+        this.gdbMiLogger = logger.child({ source: "GDB-MI", isConsole: true, color: "blue.dim" });
+        this.gdbServerLogger = logger.child({ source: "GDB-SERVER", isConsole: true, color: "cyan" });
+        this.optionalInfo = logger.child({ source: "DA", skipConsole: cliArgs.debug ? false : true });
         config.pvtIsCli = true; // inform the DA that we are running in CLI mode
         config.pvtCliOptions = { ...cliArgs }; // pass along CLI options to the DA via the config
         this.notesManager = new NotesManager(this.customTransport.timeCreated);
@@ -103,7 +159,7 @@ export class CliSessionDriver {
         // This is already routed to the CLI, no need to also route it terminal again
         this.config.routeGdbServerOutputToDebugConsole = false;
 
-        process.on('exit', () => {
+        process.on("exit", () => {
             this.dispose();
         });
 
@@ -120,9 +176,23 @@ export class CliSessionDriver {
             type: "mcu-debug",
             name: this.config.name,
             configuration: this.config,
-            customRequest: async (command: string, args?: any) => { }
+            customRequest: async (command: string, args?: any) => {},
         };
         this.debugSession = CDebugSession.GetSession(dbgSession, this.config);
+    }
+
+    private createWatchProviders() {
+        const watchStore = new WatchStore(this.config.name);
+        this.liveWatchProvider = new CliLiveWatchProvider(this, watchStore, this.config.cliOptions?.liveWatch);
+        this.watchProvider = new CliWatchProvider(this, watchStore, this.config.cliOptions?.watch);
+    }
+
+    /** Everything they hold refers to the DA session being torn down: its GDBs, varobjs and frame ids. */
+    private disposeWatchProviders() {
+        this.liveWatchProvider?.dispose();
+        this.watchProvider?.dispose();
+        this.liveWatchProvider = null;
+        this.watchProvider = null;
     }
 
     private removeCDebugSession() {
@@ -141,6 +211,7 @@ export class CliSessionDriver {
             this.registryRecord.status = state;
             new SessionRegistry().write(this.registryRecord);
         }
+        this.emit("stateChanged", state, reason);
         const infoMsg = `status: ${state}` + (reason ? `: Reason — ${reason}` : "");
         if (!this.isTTY) {
             process.stderr.write(infoMsg + os.EOL);
@@ -155,12 +226,12 @@ export class CliSessionDriver {
     async startSession(cliArgs: any) {
         // Nobody would be flying: stdin cannot be the pilot and no client is expected either.
         // Refuse now, before the gdb-server is launched and has to be torn down again.
-        if (!this.restarting && !this.stdinIsPilot && !this.cliArgs.waitForClient) {
+        if (!this.restarting && !this.stdinIsPilot && !this.cliArgs.waitForClient && !(this.cliArgs.batch && this.cliArgs.script)) {
             const msg =
-                'stdin is closed and no client can connect, so nothing would be able to control this session.\n' +
-                'Use --wait-for-client (and --nostdin if you are backgrounding this process) to drive it over the socket.';
+                "stdin is closed and no client can connect, so nothing would be able to control this session.\n" +
+                "Use --wait-for-client (and --nostdin if you are backgrounding this process) to drive it over the socket.";
             process.stderr.write(msg + os.EOL);
-            logger.error(msg.replace(/\n/g, ' '), { source: 'DA' });
+            logger.error(msg.replace(/\n/g, " "), { source: "DA" });
             process.exit(1);
         }
 
@@ -174,6 +245,22 @@ export class CliSessionDriver {
             this.stderrLogger.error("Failed to create serial ports: " + (error instanceof Error ? error.message : String(error)));
         });
 
+        if (!this.restarting && this.cliArgs.batch && !(this.stdinIsPilot && process.stdin.isTTY)) {
+            // Readline only sees Ctrl-C when it is reading a terminal, and the default would kill
+            // us without releasing the probe. Do what gdb does instead: the first one interrupts a
+            // running target (unblocking a waiting `continue`), one while halted ends the session.
+            process.on("SIGINT", () => {
+                if (this.isPaused) {
+                    this.batchAborted = true;
+                    this.exitCode = 1;
+                    this.doExit(true);
+                } else {
+                    logger.info("SIGINT received, sending interrupt to debug session...");
+                    this.doInterrupt();
+                }
+            });
+        }
+
         try {
             if (!this.restarting) {
                 await this.startSocketReader();
@@ -182,10 +269,10 @@ export class CliSessionDriver {
             this.stderrLogger.error("Failed to start socket reader: " + (error instanceof Error ? error.message : String(error)));
             process.exit(1);
         }
-        if (this.config.servertype !== 'external') {
+        if (this.config.servertype !== "external") {
             try {
                 await this.startGDBServerConsole("Starting GDB Server console...");
-            } catch (error) { }
+            } catch (error) {}
         }
 
         this.setupBreakpointsFile(this.getBreakpointsFileName());
@@ -196,6 +283,9 @@ export class CliSessionDriver {
 
         // Create and start the debug session
         logger.info("Creating debug session...");
+        // Before the DA exists, so no live-watch event can arrive ahead of its provider. Both restore
+        // their watches from the watch file; after a restart that is how the watches come back.
+        this.createWatchProviders();
         this.createCDebugSession();
         this.session = new GDBDebugSession();
 
@@ -217,65 +307,73 @@ export class CliSessionDriver {
          * setBreakpoints / setFunctionBreakpoints / setExceptionBreakpoints are no-ops
          * for the CLI and can be skipped.
          */
-        this.doInitializeRequest().then(() => {
-            logger.debug("Initialization complete. Sending launch request...");
-            this.config.request = this.config.request === 'attach' ? 'attach' : 'launch'; // guard against invalid request types
-            return this.sendRequest<DebugProtocol.LaunchResponse | DebugProtocol.AttachResponse>({
-                seq: 0,          // overwritten by sendRequest
-                type: 'request', // overwritten by sendRequest
-                command: this.config.request,
-                arguments: {
-                    noDebug: cliArgs.noDebug,
-                    ...this.config,
-                } satisfies DebugProtocol.LaunchRequestArguments,
+        this.doInitializeRequest()
+            .then(() => {
+                logger.debug("Initialization complete. Sending launch request...");
+                this.config.request = this.config.request === "attach" ? "attach" : "launch"; // guard against invalid request types
+                return this.sendRequest<DebugProtocol.LaunchResponse | DebugProtocol.AttachResponse>({
+                    seq: 0, // overwritten by sendRequest
+                    type: "request", // overwritten by sendRequest
+                    command: this.config.request,
+                    arguments: {
+                        noDebug: cliArgs.noDebug,
+                        ...this.config,
+                    } satisfies DebugProtocol.LaunchRequestArguments,
+                });
+            })
+            .then((launchResponse: DebugProtocol.LaunchResponse | DebugProtocol.AttachResponse) => {
+                if (!launchResponse.success) {
+                    throw new Error(`Launch failed: ${launchResponse.message}`);
+                }
+                logger.debug("Launch successful. Sending configurationDone...");
+                return this.sendRequest<DebugProtocol.ConfigurationDoneResponse>({
+                    seq: 0, // overwritten by sendRequest
+                    type: "request", // overwritten by sendRequest
+                    command: "configurationDone",
+                });
+            })
+            .then((configDoneResponse: DebugProtocol.ConfigurationDoneResponse) => {
+                if (!configDoneResponse.success) {
+                    throw new Error(`configurationDone failed: ${configDoneResponse.message}`);
+                }
+                logger.debug("Debug session started successfully.");
+                if (!(this.cliArgs.batch && this.scriptQueued)) {
+                    // Not twice in a batch: a `restart` in the script would queue it again, forever.
+                    this.runScript(cliArgs.script);
+                }
+                this.scriptQueued = true;
+                this.configDoneSeen = true;
+                this.openInputWhenSettled();
+            })
+            .catch((error: Error | unknown) => {
+                logger.error("Failed to start debug session: " + (error instanceof Error ? error.message : String(error)));
+                process.exit(1);
             });
-        }).then((launchResponse: DebugProtocol.LaunchResponse | DebugProtocol.AttachResponse) => {
-            if (!launchResponse.success) {
-                throw new Error(`Launch failed: ${launchResponse.message}`);
-            }
-            logger.debug("Launch successful. Sending configurationDone...");
-            return this.sendRequest<DebugProtocol.ConfigurationDoneResponse>({
-                seq: 0,          // overwritten by sendRequest
-                type: 'request', // overwritten by sendRequest
-                command: 'configurationDone',
-            });
-        }).then((configDoneResponse: DebugProtocol.ConfigurationDoneResponse) => {
-            if (!configDoneResponse.success) {
-                throw new Error(`configurationDone failed: ${configDoneResponse.message}`);
-            }
-            logger.debug("Debug session started successfully.");
-            this.runScript(cliArgs.script);
-        }).catch((error: Error | unknown) => {
-            logger.error("Failed to start debug session: " + (error instanceof Error ? error.message : String(error)));
-            process.exit(1);
-        });
     }
 
-    private async runScript(script?: string) {
+    private runScript(script?: string) {
         if (!script) {
             return;
         }
         // Implement the logic to run the GDB script here
         let scriptContent = "";
         try {
-            scriptContent = fs.readFileSync(script, 'utf-8');
+            scriptContent = fs.readFileSync(script, "utf-8");
             // Execute the GDB script content here
         } catch (error) {
             logger.error("Failed to run script: " + (error instanceof Error ? error.message : String(error)));
+            if (this.cliArgs.batch) {
+                this.exitCode = 1; // the batch has nothing to run; say so in the exit status
+            }
             return;
         }
         // Split on either line ending. Unlike the readline-based stdin and socket readers, this
         // path would otherwise leave a \r on every line of a CRLF file, and commands that take
         // their arguments verbatim (!!send) would pass it through to the target.
-        const lines = scriptContent.split(/\r?\n/);
-        for (const line of lines) {
-            // Execute each line of the GDB script here
-            if (this.isPaused) {
-                await this.handleInputLinePaused(line, false);
-            } else {
-                await this.handleInputLineRunning(line, false);
-            }
-        }
+        const lines = scriptContent.split(/\r?\n/).filter((line) => line.trim());
+        // Ahead of anything stdin or a socket queued while the session was starting: the script
+        // runs "after startup", before anyone else gets a turn.
+        this.inputQueue.unshift(...lines.map((line): QueuedLine => ({ line, source: "script" })));
     }
 
     private startGDBServerConsole(message: string): Promise<void> {
@@ -285,14 +383,18 @@ export class CliSessionDriver {
         return new Promise<void>(async (resolve, reject) => {
             const port = await this.adapter.getGdbServerConsolePort();
             const server = net.createServer((socket) => {
-                const prefix = this.config?.servertype ?? 'gdb-server';
-                const splitter = new LineSplitter((line: string, prefix: string, partial: boolean) => {
-                    this.gdbServerLogger.info(`[${prefix}] ${line}`);
-                }, prefix, 500);
-                socket.on('data', (data) => {
+                const prefix = this.config?.servertype ?? "gdb-server";
+                const splitter = new LineSplitter(
+                    (line: string, prefix: string, partial: boolean) => {
+                        this.gdbServerLogger.info(`[${prefix}] ${line}`);
+                    },
+                    prefix,
+                    500,
+                );
+                socket.on("data", (data) => {
                     splitter.write(data.toString());
                 });
-                socket.on('end', () => {
+                socket.on("end", () => {
                     splitter.end();
                 });
             });
@@ -303,7 +405,7 @@ export class CliSessionDriver {
                 this.serverConsole = server;
                 resolve();
             });
-            server.on('error', (err) => {
+            server.on("error", (err) => {
                 this.mcuStderrLogger.error(`GDB Server console error: ${err.message}`);
                 reject(err);
             });
@@ -331,45 +433,45 @@ export class CliSessionDriver {
             input: process.stdin,
             output: process.stdout,
             terminal: !!process.stdin.isTTY,
-            prompt: 'gdb> ',
+            prompt: "gdb> ",
             historySize: 1000,
             history: this.history || [],
         });
 
         // Single line handler — dispatches based on current session state.
-        this.rl.on('line', (input: string) => {
-            if (!input.trim()) {
-                if (this.isPaused) this.rl?.prompt();
-                return;
-            }
-            if (this.isPaused) {
-                this.handleInputLinePaused(input, true);
-            } else {
-                this.handleInputLineRunning(input, true);
-            }
+        this.rl.on("line", (input: string) => {
+            this.submitLine(input, "stdin");
         });
 
-        this.rl.on('history', (history) => {
+        this.rl.on("history", (history) => {
             this.history = history;
         });
 
         // Single SIGINT handler — behaviour depends on current session state.
-        this.rl.on('SIGINT', () => {
+        this.rl.on("SIGINT", () => {
             if (this.isPaused) {
                 logger.info('SIGINT ignored while paused. Type "continue" to resume or "exit" to terminate the session.');
             } else {
-                logger.info('SIGINT received, sending interrupt to debug session...');
+                logger.info("SIGINT received, sending interrupt to debug session...");
                 this.doInterrupt();
             }
         });
 
-        this.rl.on('close', () => {
+        this.rl.on("close", () => {
             // We only ever open a reader when stdin is the pilot, so its EOF ends the session --
             // even if an AI is attached over the socket. The AI is the copilot; it does not
             // inherit the controls when the human walks away. A deliberate handoff is expressed
             // at launch with --wait-for-client --nostdin, not by closing a terminal.
+            //
+            // Except in batch mode, where end of input only means there is nothing more to queue:
+            // the session ends once the queue has run dry, as `gdb -batch` does.
             if (!this.isInternalClose) {
-                this.doExit(true);
+                if (this.cliArgs.batch) {
+                    this.stdinEnded = true;
+                    this.maybeFinishBatch();
+                } else {
+                    this.doExit(true);
+                }
             }
             this.isInternalClose = false;
         });
@@ -388,15 +490,17 @@ export class CliSessionDriver {
      * so the feature degrades gracefully if Node ever removes the private method.
      */
     private refreshLine(): void {
-        if (!this.rl) { return; }
-        if (typeof (this.rl as any)._refreshLine === 'function') {
+        if (!this.rl) {
+            return;
+        }
+        if (typeof (this.rl as any)._refreshLine === "function") {
             (this.rl as any)._refreshLine();
         } else {
             // Public-API fallback: replicate what _refreshLine does.
             // This does not handle multi-line prompts or inputs or escape sequences, but it's better than
             // leaving the prompt blank with no input after every async log.
             const prompt: string = this.rl.getPrompt();
-            const line: string = this.rl.line ?? '';
+            const line: string = this.rl.line ?? "";
             const cursor: number = this.rl.cursor ?? 0;
             readline.clearLine(process.stdout, 0);
             readline.cursorTo(process.stdout, 0);
@@ -435,12 +539,12 @@ export class CliSessionDriver {
         if (!st.isCharacterDevice()) {
             return false; // FIFO or regular file: real stdin, never probe it.
         }
-        if (process.platform !== 'win32') {
+        if (process.platform !== "win32") {
             // Compare device ids rather than reading. /dev/zero and /dev/urandom are also non-TTY
             // character devices, and a read would consume a byte from them; /dev/null has a
             // distinct rdev, so this answers the question without touching the stream at all.
             try {
-                return st.rdev === fs.statSync('/dev/null').rdev;
+                return st.rdev === fs.statSync("/dev/null").rdev;
             } catch (e) {
                 // Fall through to the read below.
             }
@@ -470,7 +574,9 @@ export class CliSessionDriver {
     private get stdinIsPilot(): boolean {
         if (this.stdinIsPilotCached === undefined) {
             // startedWithNoStdin() stats fd 0, so evaluate it once and remember the answer.
-            this.stdinIsPilotCached = !this.cliArgs.nostdin && !this.startedWithNoStdin();
+            // `--batch --script` takes its commands from the script alone, as `gdb -batch -x` does.
+            const scriptIsTheBatch = !!this.cliArgs.batch && !!this.cliArgs.script;
+            this.stdinIsPilotCached = !this.cliArgs.nostdin && !scriptIsTheBatch && !this.startedWithNoStdin();
         }
         return this.stdinIsPilotCached;
     }
@@ -481,7 +587,7 @@ export class CliSessionDriver {
      * nobody is flying any more.
      */
     private hasEverHadClient = false;
-    private clientSeq = 0;
+    private clientSeq = 0; // distinguishes socket clients in the log transport's stream map
 
     /**
      * Update the prompt string and redraw the input line in place.
@@ -490,10 +596,10 @@ export class CliSessionDriver {
      */
     private setReadlineState(paused: boolean) {
         this.ensureReadline();
-        if (!this.isTTY) {
-            return; // TUI / VS Code panel — no prompt, no redraw needed
+        if (!this.isTTY || !this.rl) {
+            return; // TUI / VS Code panel — no prompt, no redraw needed; or stdin is not being read
         }
-        this.rl!.setPrompt(paused ? 'gdb> ' : '');
+        this.rl!.setPrompt(paused ? "gdb> " : "");
         if (paused) {
             // Redraws prompt + any partial input already in the buffer.
             this.rl!.prompt(true);
@@ -554,50 +660,214 @@ export class CliSessionDriver {
         return true;
     }
 
-    private handleInputLinePaused(input: string, isTerminal: boolean): Promise<void> {
+    /** Batch sources run gdb-style: an execution command is not finished until the target stops. */
+    private isBatchSource(source: InputSource): boolean {
+        return source === "script" || (source === "stdin" && !!this.cliArgs.batch);
+    }
+
+    /**
+     * Commands that act on the session rather than on the target, and must not wait behind
+     * whatever the queue is doing -- above all `pause`, which is how a human or an AI gets back
+     * control from a queue blocked on a long command. From a batch source they are queued like
+     * anything else: there, their position in the script is the point.
+     */
+    private isOutOfBand(trimmedInput: string): boolean {
+        const lower = trimmedInput.toLowerCase();
+        if (["pause", "!!sigint", "status", "!!status", "exit"].includes(lower)) {
+            return true;
+        }
+        return /^!!(ai|ai-request|ai-request-clear|note)(\s|:|$)/.test(lower);
+    }
+
+    /**
+     * Every line of input, from any source, enters here. Lines are executed one at a time, in
+     * arrival order: the next one is not taken until the previous one has finished. Before this
+     * queue each line was dispatched the moment it arrived, against whatever state the session
+     * was in at that instant -- fine for a human, but a piped script arrives all at once and
+     * every command raced the one before it.
+     */
+    private submitLine(input: string, source: InputSource) {
         const trimmedInput = input.trim();
         if (!trimmedInput) {
-            return Promise.resolve();
+            if (source === "stdin" && this.isTTY && this.isPaused) {
+                this.rl?.prompt();
+            }
+            return;
         }
-        const src = isTerminal ? 'user-input' : 'socket-input';
-        logger.info(input, { source: src, skipConsole: true }); // log user input, but not to console to avoid confusion with DA output
-        // Handle user input and send it to the debug session
-        const continueCommands = ['continue', 'c', 'cont', 'run'];
-        if (continueCommands.includes(trimmedInput.toLowerCase())) {
-            this.sendRequest<DebugProtocol.ContinueResponse>({
-                seq: 0,          // overwritten by sendRequest
-                type: 'request', // overwritten by sendRequest
-                command: 'continue',
-                arguments: { threadId: 1 }, // Assuming single-threaded target; adjust as needed
-            }).then((response) => {
-                if (!response.success) {
-                    logger.warn(`Continue request failed: ${response.message}`);
+        if (this.batchAborted && this.isBatchSource(source)) {
+            return; // the batch already failed; we are on our way out
+        }
+        if (!this.isBatchSource(source) && this.isOutOfBand(trimmedInput)) {
+            void this.executeLine(input, source);
+            return;
+        }
+        this.inputQueue.push({ line: input, source });
+        void this.drainQueue();
+    }
+
+    private async drainQueue() {
+        if (this.draining) {
+            return;
+        }
+        this.draining = true;
+        try {
+            while (this.inputOpen && this.inputQueue.length > 0) {
+                const item = this.inputQueue.shift()!;
+                const ok = await this.executeLine(item.line, item.source);
+                if (!ok && this.isBatchSource(item.source)) {
+                    this.abandonBatch(item);
                 }
-                return Promise.resolve();
-            });
-        } else if (this.handleSpecialCommands(trimmedInput, isTerminal, input)) {
-            // Special commands handled
-            return Promise.resolve();
+            }
+        } finally {
+            this.draining = false;
+        }
+        this.maybeFinishBatch();
+    }
+
+    /** A failed command stops the batch, as it stops a gdb `source` file. */
+    private abandonBatch(item: QueuedLine) {
+        const what = item.source === "script" ? `script ${this.cliArgs.script}` : "batch input";
+        logger.error(`Stopping ${what}: '${item.line.trim()}' failed`, { source: "DA", isConsole: true, command: item.line.trim(), error: "batch-aborted" });
+        this.inputQueue = this.inputQueue.filter((q) => !this.isBatchSource(q.source));
+        if (this.cliArgs.batch) {
+            this.batchAborted = true;
+            this.exitCode = 1;
+            this.doExit(true);
+        }
+    }
+
+    /** In batch mode the session ends once all of its input has been consumed and executed. */
+    private maybeFinishBatch() {
+        if (!this.cliArgs.batch || this.batchAborted || this.batchFinished) {
+            return;
+        }
+        // A batch driven over the socket alone has no end of input; it ends with `exit`.
+        const inputExhausted = this.stdinIsPilot ? this.stdinEnded : !!this.cliArgs.script && this.scriptQueued;
+        if (inputExhausted && this.inputOpen && !this.draining && this.inputQueue.length === 0) {
+            this.batchFinished = true;
+            // A batch ending in `c` exits at the stop; let that stop's watch output finish first.
+            void this.watchUpdates.then(() => this.doExit(true));
+        }
+    }
+
+    /**
+     * An execution command, recognised so that a batch can wait for the target to stop again.
+     * A trailing `&` (as in gdb's `continue &`) means "don't wait": it is stripped here, and the
+     * command finishes as soon as the target is running.
+     */
+    private parseExecCommand(trimmedInput: string): { command: string; isContinue: boolean; async: boolean } | undefined {
+        const async = trimmedInput.endsWith("&");
+        const command = async ? trimmedInput.slice(0, -1).trimEnd() : trimmedInput;
+        const verb = command.split(/\s+/)[0].toLowerCase();
+        if (["continue", "c", "cont", "run"].includes(command.toLowerCase())) {
+            return { command, isContinue: true, async };
+        }
+        const stepping = ["step", "s", "next", "n", "stepi", "si", "nexti", "ni", "finish", "fin", "until", "u", "advance", "jump"];
+        if (stepping.includes(verb)) {
+            return { command, isContinue: false, async };
+        }
+        return undefined;
+    }
+
+    /**
+     * Execute one line and resolve when it has finished, with whether it succeeded. For an
+     * execution command from a batch source, finished means the target has stopped again.
+     */
+    private async executeLine(input: string, source: InputSource): Promise<boolean> {
+        const trimmedInput = input.trim();
+        if (!trimmedInput) {
+            return true;
+        }
+        await this.watchUpdates; // a stop's watch output comes before the next command's
+        // One record per command: the structured stream (log file, socket clients) always gets it,
+        // whatever its source. The console echoes it too -- as it runs, not as it arrives, so each
+        // command sits directly above its own output in a batch -- except where it is already on
+        // screen: typed at a terminal, or an !!AI-REQUEST, which the TUI and panel turn into a banner.
+        const alreadyShown = (source === "stdin" && this.isTTY) || /^!!ai-request/i.test(trimmedInput);
+        const echo = alreadyShown ? { skipConsole: true } : { isConsole: true, consolePrefix: source === "socket" ? "socket> " : "gdb> ", color: source === "socket" ? "magenta" : "green" };
+        logger.info(input, { source: `${source === "stdin" ? "user" : source}-input`, ...echo });
+
+        const exec = this.parseExecCommand(trimmedInput);
+        const stopsBefore = this.stopCount;
+        let ok: boolean;
+        if (exec?.isContinue && this.isPaused) {
+            ok = await this.doContinue();
         } else {
-            // Anything else, we treat as a raw GDB command and send as REPL "evaluateRequest"
-            this.doReplCommand(trimmedInput).then((response) => {
-                if (!response.success) {
-                    logger.warn(`Evaluate request failed: ${response.message}`);
-                }
-            }).finally(() => {
-                if (isTerminal) {
-                    setTimeout(() => {
-                        // Only re-prompt if still paused — a continued/stopped event
-                        // may have changed state while the command was in-flight.
-                        if (this.isPaused) {
-                            this.rl?.prompt();
-                        }
-                    }, 250);
-                }
-                return Promise.resolve();
-            });
+            const special = this.handleSpecialCommands(trimmedInput, source, input);
+            if (special) {
+                return special;
+            }
+            // Anything else, we treat as a raw GDB command and send as REPL "evaluateRequest".
+            // Everything goes to GDB whether we are paused or running. We used to drop commands
+            // while running, which was a self-inflicted limitation: because we drive GDB through
+            // the MI interface (not a terminal REPL), GDB accepts plenty of commands while the
+            // target is running -- `info breakpoints`, `info threads`, breakpoint management,
+            // symbol/type and source queries. Only commands that actually read or write target
+            // state need a halted core, and GDB rejects those itself with a clear error. GDB is
+            // the authority on what is legal in the current state; our job is to deliver the
+            // command and report the answer.
+            const response = await this.doReplCommand(exec ? exec.command : trimmedInput);
+            if (!response.success) {
+                logger.warn(`Evaluate request failed: ${response.message}`);
+            }
+            ok = response.success;
+            if (source === "stdin" && this.isTTY) {
+                // Give GDB's output a moment to be printed before the prompt goes back up.
+                setTimeout(() => {
+                    // Only re-prompt if still paused — a continued/stopped event
+                    // may have changed state while the command was in-flight.
+                    if (this.isPaused) {
+                        this.rl?.prompt();
+                    }
+                }, 250);
+            }
         }
-        return Promise.resolve();
+        if (ok && exec && !exec.async && this.isBatchSource(source)) {
+            // Counted rather than tested with isPaused: a short step can stop again before its
+            // response reaches us, and a response can arrive before the `continued` event does.
+            ok = await this.waitForStop(stopsBefore);
+        }
+        return ok;
+    }
+
+    private async doContinue(): Promise<boolean> {
+        const response = await this.sendRequest<DebugProtocol.ContinueResponse>({
+            seq: 0, // overwritten by sendRequest
+            type: "request", // overwritten by sendRequest
+            command: "continue",
+            arguments: { threadId: 1 }, // Assuming single-threaded target; adjust as needed
+        });
+        if (!response.success) {
+            logger.warn(`Continue request failed: ${response.message}`);
+        }
+        return response.success;
+    }
+
+    /**
+     * Resolve once the target has stopped more than `stopsBefore` times in total, or with false
+     * after `timeoutMs`. Without a timeout this waits as long as the target runs, as gdb does;
+     * Ctrl-C or `pause` from another client is the way out.
+     */
+    private waitForStop(stopsBefore: number, timeoutMs?: number): Promise<boolean> {
+        if (this.stopCount > stopsBefore) {
+            return Promise.resolve(true);
+        }
+        return new Promise<boolean>((resolve) => {
+            let timer: NodeJS.Timeout | undefined;
+            const waiter = () => {
+                if (timer) {
+                    clearTimeout(timer);
+                }
+                resolve(true);
+            };
+            this.stopWaiters.push(waiter);
+            if (timeoutMs !== undefined) {
+                timer = setTimeout(() => {
+                    this.stopWaiters = this.stopWaiters.filter((w) => w !== waiter);
+                    resolve(false);
+                }, timeoutMs);
+            }
+        });
     }
 
     /**
@@ -605,17 +875,19 @@ export class CliSessionDriver {
      * and don't get sent to the DA as raw GDB commands. They are for controlling the session itself,
      * not the target. Some are not even gdb commands (e.g. reset)
      * @param trimmedInput use for dispatch and for commands whose arguments are tokens
-     * @param isTerminal use true for stdin
+     * @param source where the line came from
      * @param rawInput the line as typed. Use this where whitespace is payload rather than
      *                 separator -- `!!send` carries text meant for the target verbatim.
-     * @returns true if handled
+     * @returns undefined if not a special command, otherwise a promise that resolves with
+     *          whether it succeeded, once it has finished
      */
-    private handleSpecialCommands(trimmedInput: string, isTerminal: boolean, rawInput: string): boolean {
+    private handleSpecialCommands(trimmedInput: string, source: InputSource, rawInput: string): Promise<boolean> | undefined {
         // Match on the lower-cased copy; slice payloads out of `trimmedInput` so their own case
         // survives. Meta-commands are recognised case-insensitively so that capitalisation alone
         // cannot turn a command into an error; a genuine misspelling falls through to
         // unknowMetaCommand() below and is reported rather than acted on.
         const lower = trimmedInput.toLowerCase();
+        const done = (ok: boolean = true) => Promise.resolve(ok);
         if (lower.startsWith("!!manual")) {
             const match = /^!!manual\s+(start|stop|wait|status)(?:\s+--request-id\s+([a-zA-Z0-9-]+))?$/i.exec(trimmedInput);
             const requestId = match?.[2] ?? randomUUID();
@@ -623,7 +895,7 @@ export class CliSessionDriver {
             const endpoint = process.env.MCU_AI_DEBUG_UI_SOCKET, ownerId = this.registryRecord?.id;
             if (!match || !endpoint || !ownerId) {
                 failed("Use !!manual start|wait|status|stop in a VS Code-owned session. Manual does not use MCP or Live Watch.");
-                return true;
+                return done(false);
             }
             const action = match[1].toLowerCase();
             const socket = net.connect(endpoint);
@@ -650,19 +922,24 @@ export class CliSessionDriver {
             });
             socket.on("error", (error) => { answered = true; failed(String(error)); });
             socket.on("close", () => { this.manualUiClients.delete(socket); if (!answered) failed("VS Code manual UI host disconnected"); });
-            return true;
+            return done();
         }
         if (lower.startsWith("!!livewatch")) {
             logger.error("Independent CLI sessions have no Live Watch panel; attach to its F5 session", { source: "DA", isConsole: true });
-            return true;
+            return done(false);
         }
 
         if (lower === "pause" || lower === "!!sigint") {
-            this.doInterrupt();
-            return true;
+            if (!this.isBatchSource(source)) {
+                return this.doInterrupt();
+            }
+            // In a batch the next line usually needs the halted core (`bt`), and the pause
+            // response can arrive before the `stopped` event does.
+            const stopsBefore = this.stopCount;
+            return this.doInterrupt().then((ok) => ok && this.waitForStop(stopsBefore));
         }
         if (lower === "reset" || lower === "!!reset") {
-            this.sendRequest<DebugProtocol.RestartResponse>({
+            return this.sendRequest<DebugProtocol.RestartResponse>({
                 seq: 0, // overwritten by sendRequest
                 type: "request", // overwritten by sendRequest
                 command: "reset-device",
@@ -670,23 +947,47 @@ export class CliSessionDriver {
                 if (!response.success) {
                     logger.warn(`Reset request failed: ${response.message}`);
                 }
+                return response.success;
             });
-            return true;
         } else if (lower === "status" || lower === "!!status") {
             this.doStatus();
-            return true;
+            return done();
         } else if (lower === "restart" || lower === "!!restart") {
-            this.doRestart(isTerminal);
-            return true;
+            return this.doRestart(source === "stdin").then(() => true);
         } else if (lower === "exit") {
-            this.doExit(isTerminal);
-            return true;
+            return this.doExit(source === "stdin");
+        } else if (/^!!sleep(\s|$)/.test(lower)) {
+            // For batches: `c&` / `!!sleep 2000` / `pause` / `bt` samples a running target.
+            const ms = Number(lower.substring("!!sleep".length).trim());
+            if (!Number.isFinite(ms) || ms < 0) {
+                this.stdoutLogger.warn("Usage: !!sleep <milliseconds>");
+                return done(false);
+            }
+            return new Promise<boolean>((resolve) => setTimeout(() => resolve(true), ms));
+        } else if (/^!!wait-stop(\s|$)/.test(lower)) {
+            // Wait until the target is halted -- e.g. at the top of a script, for runToEntryPoint.
+            // Returns at once if it already is. A timeout counts as a failure.
+            const arg = lower.substring("!!wait-stop".length).trim();
+            const ms = arg ? Number(arg) : undefined;
+            if (ms !== undefined && (!Number.isFinite(ms) || ms < 0)) {
+                this.stdoutLogger.warn("Usage: !!wait-stop [timeout-milliseconds]");
+                return done(false);
+            }
+            if (this.isPaused) {
+                return done();
+            }
+            return this.waitForStop(this.stopCount, ms).then((ok) => {
+                if (!ok) {
+                    logger.warn(`!!wait-stop: target still running after ${ms} ms`);
+                }
+                return ok;
+            });
         } else if (lower.startsWith("!!ai-request-clear")) {
             // All we do is echo it back so the console display can pick it up and use it to trigger the AI Request UI.
             // The actual processing of the command is done in the console UI. It is an instruction to the user or a request
             // to the UI to clear/display something
             logger.info("!!AI-REQUEST-CLEAR", { isConsole: true, source: "AI" });
-            return true;
+            return done();
         } else if (lower.startsWith("!!ai-request:")) {
             // All we do is echo it back so the console display can pick it up and use it to trigger the AI Request UI.
             // The actual processing of the command is done in the console UI. It is an instruction to the user or a request
@@ -695,21 +996,20 @@ export class CliSessionDriver {
             // prefix exactly (cockpit/tui.rs), so a lower-case variant would pass through here
             // and then fail to be intercepted downstream.
             logger.info(`!!AI-REQUEST:${trimmedInput.substring("!!AI-REQUEST:".length)}`, { isConsole: true, source: "AI" });
-            return true;
+            return done();
         } else if (lower.startsWith("!!note:")) {
             // This is a command from the DA to the CLI to update the notes. The payload is in the format of !!NOTE:{"doc":[{...json-patch...}]}
             const jsonStr = trimmedInput.substring("!!NOTE:".length);
             this.handleNotes(jsonStr);
-            return true;
+            return done();
         } else if (/^!!send(\s|$)/i.test(trimmedInput)) {
             // Match on a whitespace boundary, not a literal space: `!!send\t[]` used to miss this
             // branch and fall through to the catch-all below, which forwards anything starting
             // with `!!` to the AI -- so a tab silently turned a target write into a chat message.
             // Take the arguments from the raw line: trimStart() drops indentation before the
             // command, but anything after it -- trailing spaces included -- is the target's data.
-            this.doSendToStream(rawInput.trimStart().substring("!!send".length).replace(/^\s/, ""));
-            return true;
-        } else if (isTerminal && /^!!ai(\s|$)/i.test(trimmedInput)) {
+            return done(this.doSendToStream(rawInput.trimStart().substring("!!send".length).replace(/^\s/, "")));
+        } else if (source === "stdin" && /^!!ai(\s|$)/i.test(trimmedInput)) {
             // A free-text message to whatever client is attached. This used to be the catch-all for
             // any unrecognised `!!` typed on stdin, which meant a mistyped command was relayed as
             // chat instead of being reported, and no line beginning with `!!` could ever reach gdb.
@@ -722,18 +1022,32 @@ export class CliSessionDriver {
             const request = trimmedInput.substring("!!ai".length).trim();
             if (!request) {
                 this.stdoutLogger.warn("Usage: !!ai <text> — sends the text to any connected AI");
-                return true;
+                return done(false);
             }
             logger.info(request, { skipConsole: true, source: "USER-REQUEST" });
             this.stdoutLogger.info(`Sent to any connected AI: ${request}`);
-            return true;
+            return done();
+        } else if (/^!!live-watch(\s|$)/.test(lower)) {
+            // Sliced from `trimmedInput`, not `lower`: the arguments include C expressions.
+            return this.watchCommand(this.liveWatchProvider, trimmedInput.substring("!!live-watch".length).trim());
+        } else if (/^!!watch(\s|$)/.test(lower)) {
+            return this.watchCommand(this.watchProvider, trimmedInput.substring("!!watch".length).trim());
         } else if (lower.startsWith("!!")) {
             // An unrecognised meta-command from a socket client. This is the agent's only signal
             // that it got the spelling wrong, so it is reported rather than dropped.
             this.unknowMetaCommand(trimmedInput);
-            return true;
+            return done(false);
         }
-        return false;
+        return undefined;
+    }
+
+    private watchCommand(provider: CliWatchProvider | CliLiveWatchProvider | null, args: string): Promise<boolean> {
+        if (!provider) {
+            // Only between sessions: before the first one starts, or during a restart.
+            this.stdoutLogger.warn("No debug session yet; try again once it has started");
+            return Promise.resolve(false);
+        }
+        return provider.handleCommand(args);
     }
 
     private handleNotes(message: string) {
@@ -754,13 +1068,13 @@ export class CliSessionDriver {
 
     private async doReplCommand(command: string) {
         return this.sendRequest<DebugProtocol.EvaluateResponse>({
-            seq: 0,          // overwritten by sendRequest
-            type: 'request',
-            command: 'evaluate',
+            seq: 0, // overwritten by sendRequest
+            type: "request",
+            command: "evaluate",
             arguments: {
                 expression: command,
-                context: 'repl',
-            }
+                context: "repl",
+            },
         });
     }
 
@@ -776,7 +1090,7 @@ export class CliSessionDriver {
     private savedPostStartCommands: string[] | undefined;
     private savedPreStartCommands: string[] | undefined;
     private setupBreakpointsFile(file: string) {
-        if ((!fs.existsSync(file) || fs.statSync(file).size === 0)) {
+        if (!fs.existsSync(file) || fs.statSync(file).size === 0) {
             return;
         }
         if (this.config.runToEntryPoint) {
@@ -786,9 +1100,9 @@ export class CliSessionDriver {
             this.config.postStartSessionCommands = [...existingCommands, `source ${file}`];
         } else {
             // No runToEntryPoint, set breakpoints at the beginning of the session
-            this.savedPreStartCommands = this.config.request === 'attach' ? this.config.preAttachCommands : this.config.preLaunchCommands;
+            this.savedPreStartCommands = this.config.request === "attach" ? this.config.preAttachCommands : this.config.preLaunchCommands;
             const existingCommands = this.savedPreStartCommands || [];
-            if (this.config.request === 'attach') {
+            if (this.config.request === "attach") {
                 this.config.preAttachCommands = [...existingCommands, `source ${file}`];
             } else {
                 this.config.preLaunchCommands = [...existingCommands, `source ${file}`];
@@ -802,7 +1116,7 @@ export class CliSessionDriver {
             this.savedPostStartCommands = undefined;
         }
         if (this.savedPreStartCommands) {
-            if (this.config.request === 'attach') {
+            if (this.config.request === "attach") {
                 this.config.preAttachCommands = this.savedPreStartCommands;
             } else {
                 this.config.preLaunchCommands = this.savedPreStartCommands;
@@ -812,10 +1126,7 @@ export class CliSessionDriver {
     }
 
     private getBreakpointsFileName() {
-        if (this.cliArgs.breakpointsFile) {
-            return this.cliArgs.breakpointsFile;
-        }
-        const configNameSafe = this.config.name.replace(/[^a-zA-Z0-9-_]/g, '_');
+        const configNameSafe = this.config.name.replace(/[^a-zA-Z0-9-_]/g, "_");
         return `${process.cwd()}/.mcu-debug/${configNameSafe}.bkpts`;
     }
 
@@ -826,35 +1137,43 @@ export class CliSessionDriver {
     private async doRestart(isTerminal: boolean) {
         const bkptFile = this.getBreakpointsFileName();
         await this.doReplCommand(`save breakpoints ${bkptFile}`);
+        this.disposeWatchProviders(); // startSession() below makes new ones, which reload the watch file
         for (const rtt of this.rtts) {
-            try { rtt.dispose(); } catch (e) { }
+            try {
+                rtt.dispose();
+            } catch (e) {}
         }
         // We don't close the uarts, logfile or socket server because they are shared across sessions are not
         // part of the DA. Actually not doing so provides continuity across the restart and also avoids potential
         // issues with the clients attached to them.
         this.rtts = [];
         this.restarting = true;
+        this.inputOpen = false; // reopened once the new session is up
+        this.configDoneSeen = false;
+        this.postInitializedSeen = false;
         // this.closeLineReaders();
         // While a restart is not officially supported we have some rudimentary support to finish
         // the previous session but not send a 'terminated' event which will exit our program. We kinda
         // approximate what a VSCode like client would do for a restart.
         try {
             await this.sendRequest<DebugProtocol.TerminateResponse>({
-                seq: 0,          // overwritten by sendRequest
-                type: 'request', // overwritten by sendRequest
-                command: 'restart'
+                seq: 0, // overwritten by sendRequest
+                type: "request", // overwritten by sendRequest
+                command: "restart",
             });
         } catch (error) {
             logger.error("Failed to restart session. Terminate failed: " + (error instanceof Error ? error.message : String(error)));
             process.exit(1);
         }
         this.removeCDebugSession();
-        this.startSession(this.cliArgs).then(() => {
-            this.undoSetupBreakpointsFile();
-            this.restarting = false;
-        }).catch((error) => {
-            throw error;
-        });
+        this.startSession(this.cliArgs)
+            .then(() => {
+                this.undoSetupBreakpointsFile();
+                this.restarting = false;
+            })
+            .catch((error) => {
+                throw error;
+            });
     }
 
     /**
@@ -880,7 +1199,7 @@ export class CliSessionDriver {
      * Everything after the address is payload, whitespace included -- which is why the caller
      * hands us the raw line rather than a trimmed one.
      */
-    private doSendToStream(args: string): void {
+    private doSendToStream(args: string): boolean {
         type Sink = { prefix: string; write: (text: string) => boolean };
         const sinks: Sink[] = [
             ...this.rtts.map((r) => ({
@@ -899,8 +1218,8 @@ export class CliSessionDriver {
                 },
             })),
         ];
-        sendToStream(args, sinks, (message) => {
-            const { message: text, level, ...meta } = message as any;
+        return sendToStream(args, sinks, (message) => {
+            const { message: text, level, ...meta } = message;
             logger.log(level ?? "info", text, { ...meta, isConsole: level === "error", skipConsole: level !== "error" });
         });
     }
@@ -926,7 +1245,7 @@ export class CliSessionDriver {
             rtts: this.rtts.map((rtt) => ({
                 status: rtt.getStatus(),
                 prefix: rtt.getPrefix(),
-                tcpPort: rtt.options.tcpPort,
+                tcpPort: rtt.options.pvtTcpPort,
                 channel: rtt.options.port,
                 type: rtt.options.type,
             })),
@@ -937,11 +1256,11 @@ export class CliSessionDriver {
         logger.info(`Session summary: ${JSON.stringify(obj, null, 2)}`);
     }
 
-    private doExit(isTerminal: boolean) {
-        this.sendRequest<DebugProtocol.TerminateResponse>({
-            seq: 0,          // overwritten by sendRequest
-            type: 'request', // overwritten by sendRequest
-            command: 'terminate',
+    private doExit(isTerminal: boolean): Promise<boolean> {
+        return this.sendRequest<DebugProtocol.TerminateResponse>({
+            seq: 0, // overwritten by sendRequest
+            type: "request", // overwritten by sendRequest
+            command: "terminate",
         }).then((response) => {
             if (!response.success) {
                 logger.warn(`Terminate request failed: ${response.message}`);
@@ -951,53 +1270,27 @@ export class CliSessionDriver {
                 // when the terminated event arrives via closeLineReaders().
                 this.closeLineReaders();
             }
+            return response.success;
         });
     }
 
-    private doInterrupt() {
-        this.sendRequest<DebugProtocol.PauseResponse>({
-            seq: 0,          // overwritten by sendRequest
-            type: 'request', // overwritten by sendRequest
-            command: 'pause',
+    private doInterrupt(): Promise<boolean> {
+        return this.sendRequest<DebugProtocol.PauseResponse>({
+            seq: 0, // overwritten by sendRequest
+            type: "request", // overwritten by sendRequest
+            command: "pause",
             arguments: { threadId: 1 }, // Assuming single-threaded target; adjust as needed
         }).then((response) => {
             if (!response.success) {
                 logger.warn(`Pause request failed: ${response.message}`);
             }
+            return response.success;
         });
     }
 
     // startReadlineRunning() has been merged into ensureReadline() / setReadlineState().
     // The single this.rl interface handles both paused and running states, dispatching
     // input via this.isPaused at the point each line arrives.
-
-    private handleInputLineRunning(input: string, isTerminal: boolean): Promise<void> {
-        const trimmedInput = input.trim();
-        if (!trimmedInput) {
-            return Promise.resolve();
-        }
-        const src = isTerminal ? 'user-input' : 'socket-input';
-        logger.info(input, { source: src, skipConsole: true });
-        try {
-            if (this.handleSpecialCommands(trimmedInput, isTerminal, input)) {
-                return Promise.resolve();
-            }
-        } catch {
-        }
-        // Everything else goes to GDB, exactly as it does when paused. We used to drop these
-        // silently, which was a self-inflicted limitation: because we drive GDB through the MI
-        // interface (not a terminal REPL), GDB accepts plenty of commands while the target is
-        // running -- `info breakpoints`, `info threads`, breakpoint management, symbol/type and
-        // source queries. Only commands that actually read or write target state need a halted
-        // core, and GDB rejects those itself with a clear error. GDB is the authority on what is
-        // legal in the current state; our job is to deliver the command and report the answer.
-        return this.doReplCommand(trimmedInput).then((response) => {
-            if (!response.success) {
-                logger.warn(`Evaluate request failed: ${response.message}`);
-            }
-            return Promise.resolve();
-        });
-    }
 
     /**
      * Dispatch one request into the DA and return a Promise that resolves with the response.
@@ -1016,10 +1309,10 @@ export class CliSessionDriver {
      *     const r = await this.sendRequest(...);
      *     if (!r.success) { logger.warn(...); return; }
      */
-    private sendRequest<T extends DebugProtocol.Response>(req: DebugProtocol.Request): Promise<T> {
+    public sendRequest<T extends DebugProtocol.Response>(req: DebugProtocol.Request): Promise<T> {
         const seq = this.nextSeq++;
         req.seq = seq;
-        req.type = 'request';
+        req.type = "request";
         // TODO(Ctrl-C): No timeout is applied here. Some operations (e.g. flash write) take 30+ seconds
         // on real hardware, so a fixed timeout would produce false positives. Hung gdb-servers are
         // handled via a future SIGINT handler that calls gdbMiCommands.sendInterrupt(), and escalates
@@ -1033,14 +1326,14 @@ export class CliSessionDriver {
 
     /** Routes every outgoing message (responses + events) from the DA to the right handler. */
     private handleOutgoingMessage(msg: DebugProtocol.ProtocolMessage): void {
-        if (msg.type === 'response') {
+        if (msg.type === "response") {
             const response = msg as DebugProtocol.Response;
             const resolve = this.pendingRequests.get(response.request_seq);
             if (resolve) {
                 this.pendingRequests.delete(response.request_seq);
                 resolve(response);
             }
-        } else if (msg.type === 'event') {
+        } else if (msg.type === "event") {
             this.handleEvent(msg as DebugProtocol.Event);
         }
     }
@@ -1048,37 +1341,41 @@ export class CliSessionDriver {
     /** Handle events emitted by the DA (stopped, output, terminated, etc.). */
     private handleEvent(event: DebugProtocol.Event): void {
         switch (event.event) {
-            case 'stopped': {
-                const reason = `${event.body?.reason}` + (event.body?.description ? ` — ${event.body.description}` : '');
+            case "stopped": {
+                const reason = `${event.body?.reason}` + (event.body?.description ? ` — ${event.body.description}` : "");
                 this.isPaused = true;
+                this.stopCount++;
                 this.setState("paused", reason);
-                this.setReadlineState(true);
+                const threadId: number = event.body?.threadId ?? 1;
+                this.watchUpdates = this.runStopActions(threadId).then(() => this.setReadlineState(true));
+                this.releaseStopWaiters();
                 break;
             }
-            case 'continued':
+            case "continued":
+                this.watchProvider?.onRunning();
                 this.isPaused = false;
                 this.setState("running");
                 this.setReadlineState(false);
                 break;
-            case 'terminated':
+            case "terminated":
                 if (!this.restarting) {
                     this.setState("terminated");
                     this.closeLineReaders();
-                    process.exit(0);
+                    process.exit(this.exitCode);
                 }
                 break;
-            case 'thread':
+            case "thread":
                 // threadId, reason ('started'|'exited') — mostly noise, log at debug
-                this.optionalInfo.debug('thread', { threadId: event.body?.threadId, reason: event.body?.reason });
+                this.optionalInfo.debug("thread", { threadId: event.body?.threadId, reason: event.body?.reason });
                 break;
-            case 'output': {
-                const body = event.body as DebugProtocol.OutputEvent['body'];
-                const output = body?.output ?? '';
-                const category = body?.category ?? 'console';
+            case "output": {
+                const body = event.body as DebugProtocol.OutputEvent["body"];
+                const output = body?.output ?? "";
+                const category = body?.category ?? "console";
                 this.routeOutput(category, output);
                 break;
             }
-            case 'initialized':
+            case "initialized":
                 if (this.status === "starting") {
                     this.setState("initialized");
                     if (this.session) {
@@ -1094,6 +1391,10 @@ export class CliSessionDriver {
                     }
                 }
                 break;
+            case "post-initialized":
+                this.postInitializedSeen = true;
+                this.openInputWhenSettled();
+                break;
             case "swo-configure":
                 // this.receivedSWOConfigureEvent(event);
                 break;
@@ -1102,17 +1403,79 @@ export class CliSessionDriver {
                     this.rtts.push(new CLIRTTTerminal(decoder, src));
                 });
                 break;
+            case "custom-live-watch-updates":
+                this.liveWatchProvider?.receivedVariableUpdates(event);
+                break;
+            case "custom-frame-selected":
+                // `up`/`down`/`frame N` at the gdb console. Only meaningful while stopped; chained so
+                // its output, if any, comes before the next command's.
+                if (this.isPaused) {
+                    const body = (event as CustomFrameSelectedEvent).body;
+                    this.watchUpdates = this.watchUpdates.then(async () => {
+                        try {
+                            await this.watchProvider?.onFrameChange(body);
+                        } catch (e: any) {
+                            logger.warn(`Watch update after frame change failed: ${e?.message ?? e}`);
+                        }
+                    });
+                }
+                break;
+            case "custom-live-watch-connected":
+                this.liveWatchProvider?.liveWatchConnected(event);
+                break;
             default:
                 // Custom events (custom-event-ports-done, SWOConfigure, etc.)
-                if (event.event.startsWith('custom-event-')) {
+                if (event.event.startsWith("custom-event-")) {
                     this.optionalInfo.debug(`custom event:${event.event} `, { body: event.body });
                 } else {
                     this.optionalInfo.debug(`event:${event.event} `, { body: event.body });
                 }
                 break;
-
         }
         // TODO: route stopped/output/terminated events to the TUI / headless stream
+    }
+
+    /**
+     * Open the input queue once start-up has settled: the DA has sent `post-initialized` (its
+     * session-mode commands -- runToEntryPoint, breakAfterReset -- are done) and has answered
+     * configurationDone. Either can come first.
+     *
+     * Until then our paused/running state cannot be trusted. The DA decides to continue the target
+     * (runToEntryPoint, or no breakAfterReset) while it is still halted from the reset, and the
+     * `continued` event only follows once gdb reports running. A batch that started in that gap
+     * saw a halted target -- `!!wait-stop` returned at once, and the `continue` after it was
+     * rejected as the target was by then running. The DA's own isBusy() is set synchronously when
+     * it issues the continue, so at this point it is the truth; take our state from it.
+     */
+    private openInputWhenSettled() {
+        if (this.inputOpen || !this.configDoneSeen || !this.postInitializedSeen) {
+            return;
+        }
+        if (this.isPaused && this.session?.isBusy()) {
+            this.isPaused = false;
+            this.setState("running");
+            this.setReadlineState(false);
+        }
+        this.inputOpen = true;
+        void this.drainQueue();
+    }
+
+    /** Print the watches for this stop. Never throws: a failure here must not wedge the input queue. */
+    private async runStopActions(threadId: number): Promise<void> {
+        try {
+            await this.liveWatchProvider?.onStop();
+            await this.watchProvider?.onStop(threadId);
+        } catch (e: any) {
+            logger.warn(`Watch update at stop failed: ${e?.message ?? e}`);
+        }
+    }
+
+    private releaseStopWaiters() {
+        const waiters = this.stopWaiters;
+        this.stopWaiters = [];
+        for (const waiter of waiters) {
+            waiter();
+        }
     }
 
     private closeLineReaders() {
@@ -1127,8 +1490,8 @@ export class CliSessionDriver {
         }
     }
 
-    private previousParialLine = ""
-    private previousParitalCategory = ""
+    private previousParialLine = "";
+    private previousParitalCategory = "";
     private previousPartialTimer: NodeJS.Timeout | null = null;
     private routeOutput(category: string, output: string): void {
         const doOutput = (category: string, output: string) => {
@@ -1137,30 +1500,30 @@ export class CliSessionDriver {
                 return;
             }
 
-            if (category === 'stdout' && /^\d+[-~&@^]/.test(output)) {
+            if (category === "stdout" && /^\d+[-~&@^]/.test(output)) {
                 // GDB MI command sent by DA (gdbTraces mode) — log structured, never raw to terminal
                 this.gdbMiLogger.debug(`mi: tx[MI >] ${text} `);
                 return;
             }
 
-            if (category === 'console' && output.startsWith('-> ')) {
+            if (category === "console" && output.startsWith("-> ")) {
                 // GDB MI response received — strip the '-> ' the DA added
                 const mi = text.slice(3);
                 this.gdbMiLogger.debug(`mi: rx[MI <] ${mi} `);
                 return;
             }
 
-            if ((category === 'stderr') || (category === 'stdout')) {
+            if (category === "stderr" || category === "stdout") {
                 // DA internal messages — strip the well-known prefixes
-                const prefix1 = 'mcu-debug stderr: ';
-                const prefix2 = 'mcu-debug: ';
+                const prefix1 = "mcu-debug stderr: ";
+                const prefix2 = "mcu-debug: ";
                 if (output.startsWith(prefix1)) {
                     const logLine = output.slice(prefix1.length).trimEnd();
                     this.mcuStderrLogger.info(logLine);
                 } else if (output.startsWith(prefix2)) {
                     const logLine = output.slice(prefix2.length).trimEnd();
                     this.mcuStdoutLogger.info(logLine);
-                } else if (category === 'stderr') {
+                } else if (category === "stderr") {
                     this.stderrLogger.info(text);
                 } else {
                     // A leading '\r' is the gdb-server overwriting its own line -- erase/program
@@ -1169,7 +1532,7 @@ export class CliSessionDriver {
                     // noise, and returning early would drop the progress from the log file too.
                     // During a 30-second flash it is the only evidence the session is alive, so
                     // off a terminal it becomes an ordinary log event.
-                    if (text.startsWith('\r') && !text.startsWith('\r[100')) {
+                    if (text.startsWith("\r") && !text.startsWith("\r[100")) {
                         if (this.isTTY) {
                             this.terminalWrite(text); // overwrite current line -- no need to log
                             return;
@@ -1177,7 +1540,7 @@ export class CliSessionDriver {
                         // Several updates may have coalesced into one flush, each separated by
                         // its own '\r'. Only the last one is the current state -- that is what
                         // overwriting in place would have left on screen.
-                        this.stdoutLogger.info(text.split('\r').pop() ?? text);
+                        this.stdoutLogger.info(text.split("\r").pop() ?? text);
                         return;
                     }
                     this.stdoutLogger.info(text);
@@ -1186,7 +1549,7 @@ export class CliSessionDriver {
                 // category === 'console' without '-> ': real GDB console output the user should see
                 this.gdbLogger.info(text);
             }
-        }
+        };
 
         const flushPartial = () => {
             if (this.previousParialLine) {
@@ -1200,7 +1563,7 @@ export class CliSessionDriver {
             }
         };
 
-        const isPartial = !output.endsWith('\n');
+        const isPartial = !output.endsWith("\n");
         if (isPartial && output) {
             if (this.previousParialLine) {
                 if (category !== this.previousParitalCategory) {
@@ -1248,13 +1611,13 @@ export class CliSessionDriver {
     async doInitializeRequest(): Promise<DebugProtocol.InitializeResponse> {
         logger.info("Sending initialize request...");
         const response = await this.sendRequest<DebugProtocol.InitializeResponse>({
-            seq: 0,          // overwritten by sendRequest
-            type: 'request', // overwritten by sendRequest
-            command: 'initialize',
+            seq: 0, // overwritten by sendRequest
+            type: "request", // overwritten by sendRequest
+            command: "initialize",
             arguments: {
-                clientID: 'mcu-debug-cli',
-                adapterID: 'mcu-debug',
-                pathFormat: 'path',
+                clientID: "mcu-debug-cli",
+                adapterID: "mcu-debug",
+                pathFormat: "path",
                 linesStartAt1: true,
                 columnsStartAt1: true,
                 supportsVariableType: true,
@@ -1278,10 +1641,10 @@ export class CliSessionDriver {
         let count = 0;
         const getName = (): string => {
             return `${os.tmpdir()}/mcu-debug-${process.pid}-${count++}.sock`;
-        }
+        };
         let sockPath: string;
         switch (process.platform) {
-            case 'win32':
+            case "win32":
                 // Windows named pipe path format \\.\pipe\pipename
                 return `\\\\.\\pipe\\mcu-debug-${process.pid}`;
             default:
@@ -1293,7 +1656,10 @@ export class CliSessionDriver {
         }
         if (sockPath.length > 100) {
             // Unix socket path length limit is usually around 108 chars, but can be as low as 88 on some distros with long temp dir paths. Check to avoid hard-to-diagnose errors from net.createServer.
-            logger.error(`Generated socket path is too long (${sockPath.length} chars): ${sockPath}. This may cause the socket server to fail. Consider setting TMPDIR to a shorter path and/or using a RAM disk for /tmp.`, { source: 'DA', isConsole: true });
+            logger.error(
+                `Generated socket path is too long (${sockPath.length} chars): ${sockPath}. This may cause the socket server to fail. Consider setting TMPDIR to a shorter path and/or using a RAM disk for /tmp.`,
+                { source: "DA", isConsole: true },
+            );
         }
         return sockPath;
     }
@@ -1302,22 +1668,26 @@ export class CliSessionDriver {
         const socketJsonPath = this.createSocketJsonPath();
         if (fs.existsSync(socketJsonPath)) {
             try {
-                const existing = JSON.parse(fs.readFileSync(socketJsonPath, 'utf-8'));
+                const existing = JSON.parse(fs.readFileSync(socketJsonPath, "utf-8"));
                 if (existing && existing.pid) {
                     // Check if the process is still running
                     try {
-                        const list = await find('pid', existing.pid);
+                        const list = await find("pid", existing.pid);
                         if (list.length > 0) {
-                            logger.error(`Socket file ${socketJsonPath} already exists and process ${existing.pid} is still running. Is another instance running ? `, { source: 'DA', isConsole: true, ...existing });
+                            logger.error(`Socket file ${socketJsonPath} already exists and process ${existing.pid} is still running. Is another instance running ? `, {
+                                source: "DA",
+                                isConsole: true,
+                                ...existing,
+                            });
                         }
                     } catch (err) {
-                        logger.warn(`Socket file ${socketJsonPath} already exists but process ${existing.pid} is not running.It will be overwritten.`, { source: 'DA', isConsole: true, ...existing });
+                        logger.warn(`Socket file ${socketJsonPath} already exists but process ${existing.pid} is not running.It will be overwritten.`, { source: "DA", isConsole: true, ...existing });
                     }
                 } else {
-                    logger.warn(`Socket file ${socketJsonPath} already exists but has unexpected content.It will be overwritten.`, { source: 'DA', isConsole: true, content: existing });
+                    logger.warn(`Socket file ${socketJsonPath} already exists but has unexpected content.It will be overwritten.`, { source: "DA", isConsole: true, content: existing });
                 }
             } catch (err) {
-                logger.error(`Socket file ${socketJsonPath} already exists and could not be read.Is another instance running ? `, { source: 'DA', isConsole: true });
+                logger.error(`Socket file ${socketJsonPath} already exists and could not be read.Is another instance running ? `, { source: "DA", isConsole: true });
             }
         }
     }
@@ -1330,14 +1700,14 @@ export class CliSessionDriver {
             this.server = net.createServer((conn) => {
                 const rl = readline.createInterface({ input: conn });
                 rl.on("line", (line) => {
-                    if (this.isPaused) {
-                        this.handleInputLinePaused(line, false);
-                    } else {
-                        this.handleInputLineRunning(line, false);
-                    }
+                    this.submitLine(line, "socket");
                 });
-                rl.on("error", (error) => {
-                    logger.debug(`Socket client error: ${error.message}`, { source: "DA" });
+                // readline re-emits its input's errors on the interface, so this is where a client
+                // that goes away mid-write (EPIPE, ECONNRESET) surfaces. Unhandled, it became an
+                // uncaught exception and ended the debug session. It is only a disconnect: 'close'
+                // follows and does the bookkeeping.
+                rl.on("error", (err) => {
+                    logger.debug(`Socket client error: ${err.message}`, { source: "DA" });
                 });
                 if (!this.customTransport.getRingBuffer().isEmpty()) {
                     // Replay recent history to the new client, trimmed to a whole-line boundary.
@@ -1356,6 +1726,8 @@ export class CliSessionDriver {
                 // Also pipe mux output back to this connection
                 this.serverClients.add(conn);
                 this.hasEverHadClient = true;
+                // One key per connection: they all share the socket path, and under that one key
+                // each new client replaced the last, and the first to close cut off the rest.
                 this.customTransport.addStream(conn, `${socketPath}#${++this.clientSeq}`);
                 conn.on("close", () => {
                     this.serverClients.delete(conn);
@@ -1418,7 +1790,7 @@ export class CliSessionDriver {
     private unknowMetaCommand(cmd: string) {
         // warn, not info: this is the only indication a client gets that its command was not
         // understood, and an agent filtering on level would read an info line as normal traffic.
-        logger.warn(`Unhandled meta-command from clients: ${cmd}`, { source: 'DA', isConsole: true, command: cmd, error: 'unknown-meta-command' });
+        logger.warn(`Unhandled meta-command from clients: ${cmd}`, { source: "DA", isConsole: true, command: cmd, error: "unknown-meta-command" });
     }
 
     private writeSockFile(socketPath: string) {

@@ -1,5 +1,16 @@
 import { DebugProtocol } from "@vscode/debugprotocol";
-import { ConfigurationArguments, GDBServerController, SWOConfigureEvent, TcpPortDef, TcpPortDefMap, createPortName, genDownloadCommands, getGDBSWOInitCommands } from "./common";
+import {
+    ConfigurationArguments,
+    GDBServerController,
+    RTTServerHelper,
+    SWOConfigureEvent,
+    SessionMode,
+    TcpPortDef,
+    TcpPortDefMap,
+    createPortName,
+    genDownloadCommands,
+    getGDBSWOInitCommands,
+} from "./common";
 import { EventEmitter } from "events";
 
 export class PyOCDServerController extends EventEmitter implements GDBServerController {
@@ -67,6 +78,14 @@ export class PyOCDServerController extends EventEmitter implements GDBServerCont
         return ret;
     }
 
+    /**
+     * pyOCD never serves RTT itself, so there is nothing to allocate.
+     *
+     * It *has* a `monitor rtt` command set, and this controller used to emit it. Nothing ever
+     * polled it: OpenOCD's RTT is driven over its tcl interface and pyOCD has no equivalent, so
+     * the commands were issued and then waited on for ever. `engine: "gdb-server"` is refused for
+     * pyOCD in the config resolver for the same reason; the builtins are the only options.
+     */
     public allocateRTTPorts(): Promise<void> {
         return Promise.resolve();
     }

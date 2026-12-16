@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // fetch-bin: populate the Rust helper binaries for contributors who don't build the Rust side.
 //
-// The published MCU-Debug extension already ships the version-matched `mdbg` binaries. When it's
+// The published MCU-Debug extension already ships the version-matched `mcu-debug-agent` binaries. When it's
 // installed, its `bin/` directory is sitting unzipped on disk — so we just copy it into the repo.
 // No download, no unzip, no network. If the extension isn't installed, we say so and stop: if you
 // haven't installed MCU-Debug, you're not set up to work on it yet.
@@ -95,6 +95,12 @@ function main() {
         process.exit(1);
     }
 
+    const helper = process.platform === "win32" ? "mcu-debug-agent.exe" : "mcu-debug-agent";
+    const hostBinary = path.join(srcBin, `${process.platform}-${process.arch}`, helper);
+    if (!fs.existsSync(hostBinary)) {
+        console.error(`Installed extension ${found.version} has no compatible agent at ${hostBinary}. Run npm run build:rust:dev.`);
+        process.exit(1);
+    }
     console.log(`Using installed ${EXT_ID} v${found.version}`);
     console.log(`  from: ${found.dir}`);
     copyDir(srcBin, repoBinDir);

@@ -1,14 +1,29 @@
-import { TabState } from '@mcu-debug/shared';
-import { SerialParams } from '@mcu-debug/shared/serial-helper/SerialParams';
-import * as fs from 'fs';
-import * as net from 'net';
+// Copyright (c) 2026 MCU-Debug Authors.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import { TabState } from "@mcu-debug/shared";
+import { SerialParams } from "@mcu-debug/shared/serial-helper/SerialParams";
+import * as fs from "fs";
+import * as net from "net";
 import { StringDecoder } from "node:string_decoder";
-import { EventEmitter } from 'node:events';
-import * as path from 'node:path';
-import { AnsiHelpers } from '../common/ansi-helpers';
-import { logger } from '../common/logger';
-import { ISerialPortView, getHostAdapter } from '../common/host-adapter';
-import { LineBuffer, trimBrackets } from '../common/utils';
+import { EventEmitter } from "node:events";
+import * as path from "node:path";
+import { AnsiHelpers } from "../common/ansi-helpers";
+import { logger } from "../common/logger";
+import { ISerialPortView, getHostAdapter } from "../common/host-adapter";
+import { LineBuffer, trimBrackets } from "../common/utils";
 
 export class CLISerialPortView implements ISerialPortView {
     public readonly emitter = new EventEmitter();
@@ -19,7 +34,12 @@ export class CLISerialPortView implements ISerialPortView {
     private decoder = new StringDecoder("utf8");
     private static existingPrefixes = new Set<string>();
 
-    constructor(private device: string, public serialConfig: SerialParams, doClear: boolean = false, private tcpPort: number = 0) {
+    constructor(
+        private device: string,
+        public serialConfig: SerialParams,
+        doClear: boolean = false,
+        private tcpPort: number = 0,
+    ) {
         let label = serialConfig.label ? trimBrackets(serialConfig.label) : path.basename(device);
         let counter = 1;
         const baseLabel = label;
@@ -40,7 +60,7 @@ export class CLISerialPortView implements ISerialPortView {
             // has already removed the CRLF terminator, so anything left here the firmware sent.
             const clean = AnsiHelpers.stripTerminalControl(line);
             if (line && !clean) {
-                return;     // pure cursor control: not blank spacing the firmware asked for
+                return; // pure cursor control: not blank spacing the firmware asked for
             }
             const str = clean ? `${source} ${clean}` : source;
             if (this.logFileStream) {
@@ -155,8 +175,7 @@ export class CLISerialPortView implements ISerialPortView {
         }
     }
 
-    public setInputMode(input_mode: string | undefined) {
-    }
+    public setInputMode(input_mode: string | undefined) {}
 
     restartSocket() {
         this.destroySocket();

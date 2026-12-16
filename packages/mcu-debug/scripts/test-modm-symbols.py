@@ -9,7 +9,7 @@ import time
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--elf', type=Path, required=True)
-parser.add_argument('--helper', type=Path, default=Path(__file__).resolve().parents[1]/'bin/linux-x64/mdbg')
+parser.add_argument('--helper', type=Path, default=Path(__file__).resolve().parents[1]/'bin/linux-x64/mcu-debug-agent')
 parser.add_argument('--expect', action='append', default=[])
 args = parser.parse_args()
 expected = set(args.expect or ['app::pb8_debug', 'SystemCoreClock', 'modm::platform::delay_fcpu_MHz'])

@@ -27,6 +27,9 @@ export interface GdbProtocolVariable extends DebugProtocol.Variable {
     addressOf?: string;
     sizeof?: number;
     editable?: "true" | "false" | undefined;
+    // gdb's child count. Lets a client decline to expand a node before listing its children:
+    // listing creates a varobj per child, and only roots are ever '-var-delete'd.
+    numchild?: number;
 }
 
 // TODO: use copyInterfaceProperties utility, or similar, to create a template object,
@@ -47,6 +50,7 @@ export const GdbProtocolVariableTemplate: GdbProtocolVariable = {
     sizeof: 0,
     editable: "true",
     addressOf: "",
+    numchild: 0,
 };
 
 export interface VariablesLiveResponse extends DebugProtocol.VariablesResponse {
@@ -136,9 +140,6 @@ export interface LiveConnectedEvent extends DebugProtocol.Event {
 
 export interface MemoryReadRequestLiveArguments extends DebugProtocol.ReadMemoryArguments {
     command: "readMemoryLive";
-    memoryReference: string;
-    offset?: number;
-    count: number;
 }
 
 export interface MemoryReadLiveResponse extends DebugProtocol.ReadMemoryResponse {
@@ -149,11 +150,17 @@ export interface MemoryReadLiveResponse extends DebugProtocol.ReadMemoryResponse
     };
 }
 
+/**
+ * The standard DAP `writeMemory` arguments, plus our opt-in for writing to a running target. Without
+ * it, a write while the target runs is refused (reads need no opt-in). Other adapters ignore the field.
+ */
+export interface WriteMemoryArgumentsMcuDebug extends DebugProtocol.WriteMemoryArguments {
+    allowWhileRunning?: boolean;
+}
+
+/** Deprecated alias of the standard `writeMemory` with `allowWhileRunning: true`. */
 export interface MemoryWriteRequestLiveArguments extends DebugProtocol.WriteMemoryArguments {
     command: "writeMemoryLive";
-    memoryReference: string;
-    offset?: number;
-    data: string;
 }
 
 export interface MemoryWriteLiveResponse extends DebugProtocol.WriteMemoryResponse {

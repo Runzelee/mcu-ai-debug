@@ -211,7 +211,7 @@ This fork builds on [`mcu-debug/mcu-debug`](https://github.com/mcu-debug/mcu-deb
 
 ### Licenses
 
-The project uses a **multi-component license model**. See [LICENSE](https://github.com/Runzelee/mcu-ai-debug/blob/main/LICENSE), [LICENSE-MIT](https://github.com/Runzelee/mcu-ai-debug/blob/main/LICENSE-MIT), [LICENSE-APACHE](https://github.com/Runzelee/mcu-ai-debug/blob/main/LICENSE-APACHE) and the component licenses, including [packages/mdbg/LICENSE](https://github.com/Runzelee/mcu-ai-debug/blob/main/packages/mdbg/LICENSE).
+The project uses a **multi-component license model**. See [LICENSE](https://github.com/Runzelee/mcu-ai-debug/blob/main/LICENSE), [LICENSE-MIT](https://github.com/Runzelee/mcu-ai-debug/blob/main/LICENSE-MIT), [LICENSE-APACHE](https://github.com/Runzelee/mcu-ai-debug/blob/main/LICENSE-APACHE) and the component licenses, including [packages/mcu-debug-agent/LICENSE](https://github.com/Runzelee/mcu-ai-debug/blob/main/packages/mcu-debug-agent/LICENSE).
 
 Where individual source files include their own license headers, those headers apply. Otherwise, follow the applicable component license.
 

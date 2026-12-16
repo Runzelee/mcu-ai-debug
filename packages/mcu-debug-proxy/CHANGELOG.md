@@ -1,7 +1,5 @@
 # Change Log
 
-> **Pre-release:** there is no release version yet. Install via the dropdown beside **Install** and pick *Install Pre-Release Version*.
-
 This extension's version tracks the main
 [MCU-Debug](https://marketplace.visualstudio.com/items?itemName=mcu-debug.mcu-debug) extension so
 that the two always install as a matched pair. Most entries here are version bumps with no
@@ -15,7 +13,24 @@ extension's
 
 ## [Unreleased]
 
-## [v0.1.18] - 2026-09-??
+## [v0.2.1] - 2026-12-16
+
+- Probe Agent status reporting (`mcu-debug-agent proxy --status` and `MCU-Debug Developer: Show Probe Agent Status`) now includes the path to the active daemon log file and log directory.
+- Version bump to stay in lockstep with `mcu-debug` v0.2.1.
+
+## [v0.2.0] - 2026-12-15
+
+- The proxy excutable is now called `mcu-debug-agent`. It is used both for local and remote debug scenarios. It is still a requirement to have both the main and the proxy extension versions be the same.
+
+## [v0.1.20] - 2026-10-14
+
+### General
+- The Rust executable `mdbg` is now named `mcu-debug-agent`. Most prople do not use this executable directly
+  except when using `ssh` without VSCode. This executable for Windows also identifies itself as coming
+  from the "MCU Debug Authors" so it is easily identifable in the firewall dialog that may popup. This also
+  helps in the Activity Monitor, Process Viewer, pkill, ps, etc. to identify the agent process
+
+## [v0.1.19] - 2026-10-09
 
 No changes. The version is kept in step with the main extension so that the two always install
 as a matched pair.

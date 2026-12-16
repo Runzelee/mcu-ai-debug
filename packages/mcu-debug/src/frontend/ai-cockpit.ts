@@ -213,7 +213,7 @@ export class AICockpit extends ManagedTab {
         super("ai-cockpit", "AI Cockpit", "Enter GDB command or press F1 for help", "cooked");
         this.modeOverride = context.workspaceState.get<CockpitSessionMode>("mcu-ai-debug.cockpit.sessionMode");
         this.logger = this.createLogger();
-        this.enumerateLaunchConfigurations().then(configs => {
+        this.enumerateLaunchConfigurations().then((configs) => {
             this.launchConfigCache = configs;
             this.postCockpitUiState();
         });
@@ -251,22 +251,24 @@ export class AICockpit extends ManagedTab {
     }
 
     private printHelp() {
-        this.send([
-            "AI Cockpit Help",
-            "  F1                       Show this help",
-            "  Enter                    Send current input to the session driver which forwards to gdb",
-            "  Up/Down                  Recall previously entered lines",
-            "  run/start                Start a new debug session with current selected launch/attach configuration",
-            "  continue                 Drive session execution (you can also use gdb aliases)",
-            "  next/step/finish         Step through code (next/step-over, step-into, step-out/finish)",
-            "  pause / Ctrl+C           Pause execution",
-            "  reset/restart            Reset device or restart the session",
-            "  !!send text              Send text (including newlines) to RTT/Serial port if there is only one",
-            "  !!send [port] text       Send text (including newlines) to the specified RTT/Serial port",
-            "  !!ai text                Send attached AI a message",
-            "  exit                     End the debug session (will do proper cleanup and then forward exit to gdb)",
-            "",
-        ].join("\n"));
+        this.send(
+            [
+                "AI Cockpit Help",
+                "  F1                       Show this help",
+                "  Enter                    Send current input to the session driver which forwards to gdb",
+                "  Up/Down                  Recall previously entered lines",
+                "  run/start                Start a new debug session with current selected launch/attach configuration",
+                "  continue                 Drive session execution (you can also use gdb aliases)",
+                "  next/step/finish         Step through code (next/step-over, step-into, step-out/finish)",
+                "  pause / Ctrl+C           Pause execution",
+                "  reset/restart            Reset device or restart the session",
+                "  !!send text              Send text (including newlines) to RTT/Serial port if there is only one",
+                "  !!send [port] text       Send text (including newlines) to the specified RTT/Serial port",
+                "  !!ai text                Send attached AI a message",
+                "  exit                     End the debug session (will do proper cleanup and then forward exit to gdb)",
+                "",
+            ].join("\n"),
+        );
     }
 
     public async startDebugSession(configName?: string) {
@@ -390,10 +392,10 @@ export class AICockpit extends ManagedTab {
             // from a terminal/TUI one. See LAUNCH_ORIGIN_ENV in analytics/telemetry-core.ts.
             env: { ...process.env, [LAUNCH_ORIGIN_ENV]: "vscode-panel", MCU_AI_DEBUG_UI_SOCKET: this.uiEndpoint, MCU_AI_DEBUG_WINDOW_ID: this.bridge?.windowIdentity ?? String(process.pid) },
             stdio: "pipe",
-            windowsHide: true
+            windowsHide: true,
         });
         this.process.on("spawn", () => {
-            this.setState({ kind: 'active' });
+            this.setState({ kind: "active" });
             this.postCockpitUiState();
         });
         this.process.stdout?.on("data", (data) => {
@@ -423,7 +425,7 @@ export class AICockpit extends ManagedTab {
     }
 
     setInactive() {
-        this.setState({ kind: 'inactive' });
+        this.setState({ kind: "inactive" });
         this.setLabel(`AI Cockpit`);
         this.postCockpitUiState();
     }
@@ -476,7 +478,7 @@ export class AICockpit extends ManagedTab {
             }
             const version = result.stdout.trim();
             // We need version 22 or higher
-            const majorVersion = parseInt(version.replace(/^v/, '').split('.')[0], 10);
+            const majorVersion = parseInt(version.replace(/^v/, "").split(".")[0], 10);
             if (isNaN(majorVersion) || majorVersion < 22) {
                 this.logger?.error(`Node.js version 22 or higher is required to run the AI Cockpit. Detected version: ${version}`);
                 return false;
@@ -502,18 +504,16 @@ export class AICockpit extends ManagedTab {
                 getHostAdapter().debugMessage(str);
                 this.send(str);
                 callback();
-            }
+            },
         });
         this.logger = winston.createLogger({
-            level: 'info',
+            level: "info",
             format: winston.format.combine(
                 winston.format.colorize(),
                 winston.format.timestamp(),
-                winston.format.printf(({ timestamp, level, message }) => `${timestamp} ${level}: [ai-cockpit] ${message}`)
+                winston.format.printf(({ timestamp, level, message }) => `${timestamp} ${level}: [ai-cockpit] ${message}`),
             ),
-            transports: [
-                new winston.transports.Stream({ stream: this.loggerWriter })
-            ]
+            transports: [new winston.transports.Stream({ stream: this.loggerWriter })],
         });
         return this.logger;
     }
@@ -644,46 +644,46 @@ export class AICockpit extends ManagedTab {
         switch (this.sessionState) {
             case "paused":
                 return {
-                    "continue": hasProcess,
-                    "pause": false,
+                    continue: hasProcess,
+                    pause: false,
                     "step-over": hasProcess,
                     "step-into": hasProcess,
                     "step-out": hasProcess,
-                    "restart": hasProcess,
-                    "reset": hasProcess,
-                    "stop": hasProcess,
+                    restart: hasProcess,
+                    reset: hasProcess,
+                    stop: hasProcess,
                 };
             case "running":
             case "starting":
             case "initialized":
                 return {
-                    "continue": false,
-                    "pause": hasProcess,
+                    continue: false,
+                    pause: hasProcess,
                     "step-over": false,
                     "step-into": false,
                     "step-out": false,
-                    "restart": hasProcess,
-                    "reset": hasProcess,
-                    "stop": hasProcess,
+                    restart: hasProcess,
+                    reset: hasProcess,
+                    stop: hasProcess,
                 };
             case "terminated":
             case "not-started":
             default:
                 return {
-                    "continue": true,  // This is a run/continue button
-                    "pause": false,
+                    continue: true, // This is a run/continue button
+                    pause: false,
                     "step-over": false,
                     "step-into": false,
                     "step-out": false,
-                    "restart": false,
-                    "reset": false,
-                    "stop": false,
+                    restart: false,
+                    reset: false,
+                    stop: false,
                 };
         }
     }
 
     private postCockpitUiState(): void {
-        const capitalize = (s: string) => s.length > 0 ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+        const capitalize = (s: string) => (s.length > 0 ? s.charAt(0).toUpperCase() + s.slice(1) : s);
         const reason = capitalize(this.reasonText);
         const state = capitalize(this.sessionState);
         const statusText = state + (reason ? `: ${reason}` : "");
@@ -736,12 +736,11 @@ export class AICockpit extends ManagedTab {
             } else if (configNames.length === 1) {
                 config = configs[configNames[0]];
             } else {
-                vscode.window.showQuickPick(configNames, { placeHolder: "Select a launch configuration for the AI Cockpit debug session" })
-                    .then((selected) => {
-                        if (selected) {
-                            this.startDebugSession(selected);
-                        }
-                    });
+                vscode.window.showQuickPick(configNames, { placeHolder: "Select a launch configuration for the AI Cockpit debug session" }).then((selected) => {
+                    if (selected) {
+                        this.startDebugSession(selected);
+                    }
+                });
                 return undefined;
             }
         }
@@ -749,7 +748,7 @@ export class AICockpit extends ManagedTab {
         return config;
     }
 
-    private async enumerateLaunchConfigurations(): Promise<{ [key: string]: any; }> {
+    private async enumerateLaunchConfigurations(): Promise<{ [key: string]: any }> {
         if (!vscode.workspace.workspaceFolders) {
             return {};
         }
@@ -779,9 +778,8 @@ export class AICockpit extends ManagedTab {
         // configs in the cockpit panel needs to be updated.
         const oldConfigNames = Object.keys(this.launchConfigCache);
         const newConfigNames = Object.keys(launchConfigs);
-        const areConfigsDifferent = oldConfigNames.length !== newConfigNames.length ||
-            oldConfigNames.some(name => !launchConfigs[name]) ||
-            newConfigNames.some(name => !this.launchConfigCache[name]);
+        const areConfigsDifferent =
+            oldConfigNames.length !== newConfigNames.length || oldConfigNames.some((name) => !launchConfigs[name]) || newConfigNames.some((name) => !this.launchConfigCache[name]);
         if (!this.selectedConfigName || !launchConfigs[this.selectedConfigName]) {
             this.selectedConfigName = newConfigNames[0] ?? null;
         }
@@ -817,7 +815,7 @@ export class AICockpit extends ManagedTab {
             clearTimeout(this.timer);
         }
         this.timer = setTimeout(() => {
-            this.enumerateLaunchConfigurations()
+            this.enumerateLaunchConfigurations();
             // If the changed file is the one we are currently using for the debug session, we may want to reload it and update the session. For now, we just log it.
         }, 1000); // Debounce to avoid multiple events in quick succession
     }

@@ -43,7 +43,8 @@ test("independent CLI relays Start and the owner's Stop over its existing UI soc
     try {
         await server.start();
         process.env.MCU_AI_DEBUG_UI_SOCKET = server.endpoint;
-        assert.equal(driver.handleSpecialCommands("!!manual start --request-id relay-1", false, "!!manual start --request-id relay-1"), true);
+        const command = "!!manual start --request-id relay-1";
+        assert.equal(await driver.handleSpecialCommands(command, "socket", command), true);
         await until(() => output.some((record) => record.requestId === "relay-1" && record.state === "active"));
         assert.equal(inputs.length, 1);
         const state = manager.status(owner.id);

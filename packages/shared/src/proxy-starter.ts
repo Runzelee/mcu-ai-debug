@@ -36,7 +36,7 @@ export function fmtBindErrors(obj: any): string[] | null {
 /**
  * Launch-or-reuse the singleton proxy on the Windows host from a WSL guest.
  *
- * `mdbg proxy` self-daemonizes: the process we run is a short-lived *foreground
+ * `mcu-debug-agent proxy` self-daemonizes: the process we run is a short-lived *foreground
  * launcher* that re-spawns a detached daemon, forwards the daemon's discovery
  * line to its stdout, and exits — whether it becomes the owner or reuses a
  * running proxy. Because the foreground always exits quickly, we can simply run
@@ -124,6 +124,7 @@ export async function startOrReuseProxyServerOnWslHost(proxyPolicy: ProxyLaunchP
                     hosts: discovery.hosts ?? [],
                     bindErrors: fmtBindErrors(discovery),
                     version: discovery.version,
+                    build: discovery.build,
                     pid: discovery.pid,
                     // The token the RUNNING proxy reports — on reuse this is the
                     // first launcher's token, not our NONCE.
@@ -236,13 +237,13 @@ export function proxyServerCommand<T>(command: string, logger: ProxyCommandLogge
         };
 
         const cmd = command.replace(prefix, "");
-        const nonce = (Math.random() + Math.random()).toString(36).substring(2, 15).padEnd(16, '0');
+        const nonce = (Math.random() + Math.random()).toString(36).substring(2, 15).padEnd(16, "0");
         const params: ProxyProvisionRequest = {
             v: 1,
             api: cmd,
             authority: createAuthority(),
             args: args_,
-            resultsFile: os.tmpdir() + `/mcu-debug-${nonce}.json`,      // nonce embedded in filename to avoid collisions
+            resultsFile: os.tmpdir() + `/mcu-debug-${nonce}.json`, // nonce embedded in filename to avoid collisions
         };
         const url = new URL(`vscode://mcu-debug.mcu-debug/provision`);
         // Serialize the whole request as ONE JSON param. Handing the typed object
@@ -250,7 +251,9 @@ export function proxyServerCommand<T>(command: string, logger: ProxyCommandLogge
         // `v: 1` into "1" and, worse, the `args` array into "[object Object]".
         // JSON round-trips every field with its real type.
         url.search = new URLSearchParams({ req: JSON.stringify(params) }).toString();
-        try { fs.unlinkSync(params.resultsFile); } catch { }
+        try {
+            fs.unlinkSync(params.resultsFile);
+        } catch {}
 
         if (!useExternalUriMethod) {
             // --open-url does not work in WSL or Docker containers, so we spawn the VS Code CLI
@@ -294,8 +297,8 @@ export function proxyServerCommand<T>(command: string, logger: ProxyCommandLogge
         (async () => {
             while (!resolved) {
                 if (!fs.existsSync(params.resultsFile)) {
-                    await new Promise(resolve => setTimeout(resolve, 500));
-                    continue
+                    await new Promise((resolve) => setTimeout(resolve, 500));
+                    continue;
                 }
                 if (resolved) {
                     return;
@@ -334,13 +337,11 @@ export function createAuthority(): string {
     return `cli-proxy-${osType}-${user}-${host}`;
 }
 
-
-// Launch (or reuse) the singleton proxy and read its discovery line. `mdbg proxy`
+// Launch (or reuse) the singleton proxy and read its discovery line. `mcu-debug-agent proxy`
 // self-daemonizes: the process we spawn is a short-lived foreground launcher that
 // re-spawns a detached daemon, forwards its discovery line to stdout, and exits.
 // The daemon (owner) survives on its own; we never own or manage it.
-export function startProxyServerWithPolicy(
-    proxyPolicy: ProxyLaunchPolicy, proxyPath: string, STARTUP_TIMEOUT_MS: number): Promise<ProxyLaunchResults> {
+export function startProxyServerWithPolicy(proxyPolicy: ProxyLaunchPolicy, proxyPath: string, STARTUP_TIMEOUT_MS: number): Promise<ProxyLaunchResults> {
     return new Promise<ProxyLaunchResults>((resolve, reject) => {
         const messages: string[] = [];
         const errors: string[] = [];
@@ -373,7 +374,7 @@ export function startProxyServerWithPolicy(
         // idle-timeout). `--token` is used only if WE become the owner; on reuse
         // the running proxy keeps its own token and reports it in the discovery.
         const args = ["proxy", "--host", proxyPolicy!.bindHost, "--port", port.toString(), "--token", NONCE];
-        // This spawned process is the SHORT-LIVED foreground launcher. `mdbg proxy`
+        // This spawned process is the SHORT-LIVED foreground launcher. `mcu-debug-agent proxy`
         // re-spawns a detached daemon itself, forwards the daemon's discovery line
         // to this process's stdout, and exits (owner OR reuse — both exit now).
         // So we do NOT need detached / unref here — survival is the daemon's job.
@@ -426,6 +427,7 @@ export function startProxyServerWithPolicy(
                         // The daemon that answered, which on the reuse path is not the binary we
                         // just ran. Callers use it to notice they are on a stale daemon.
                         version: json.version,
+                        build: json.build,
                         pid: json.pid,
                     };
                     resolve(baseResults);

@@ -19,11 +19,34 @@
 
 export const PROXY_EXT_ID = "mcu-debug.mcu-debug-proxy";
 export const PROXY_PING_CMD = "mcu-debug-proxy.ping";
-/** Asks the proxy extension to run `mdbg proxy --status` on the probe host and hand back
+/** Asks the proxy extension to run `mcu-debug-agent proxy --status` on the probe host and hand back
  *  its JSON. Only that extension can: the agent's binary and its loopback admin port are
  *  both on the UI side, which in a remote window is a different machine from this one. */
 export const PROXY_STATUS_CMD = "mcu-debug-proxy.proxyStatus";
 export const PROXY_NAME = "MCU-Debug Proxy Server";
+/**
+ * Registered by *this* extension and called by the proxy extension when it activates, passing
+ * the same `{ version }` its ping returns. It lets the proxy tell us it has arrived, instead of
+ * us only polling for it. The proxy extension has its own copy of this string (the two packages
+ * share no source), so keep them in step.
+ */
+export const PROXY_HELLO_CMD = "mcu-debug.proxyHello";
+
+/** What the proxy says about itself, from either its ping reply or its hello. */
+export interface ProxyIdentity {
+    version: string;
+}
+
+/**
+ * Validate a ping reply or hello payload. `undefined` means "not a proxy we understand" -- an
+ * older proxy, or an unrelated caller -- and must be treated the same as no answer.
+ */
+export function parseProxyIdentity(x: unknown): ProxyIdentity | undefined {
+    if (x && typeof x === "object" && typeof (x as { version?: unknown }).version === "string" && (x as { version: string }).version) {
+        return { version: (x as { version: string }).version };
+    }
+    return undefined;
+}
 
 /**
  * Does this debug configuration need the UI-side proxy extension?
@@ -48,9 +71,8 @@ export function needsProxyExtension(hc: any): boolean {
     if (obj.enabled === false) {
         return false;
     }
-    // Anything that is not "ssh" -- including a missing or malformed type -- needs the proxy.
-    // `!==` against a literal is total, so no guard is needed for non-string values.
-    return obj.type !== "ssh";
+    // SSH deploys its own agent and "local" uses the workspace extension's own binary.
+    return obj.type !== "ssh" && obj.type !== "local";
 }
 
 /**

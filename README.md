@@ -213,7 +213,7 @@ This fork builds on [`mcu-debug/mcu-debug`](https://github.com/mcu-debug/mcu-deb
 
 ### Licenses
 
-The project uses a **multi-component license model**. See [LICENSE](LICENSE), [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE) and the component licenses, including [packages/mdbg/LICENSE](packages/mdbg/LICENSE).
+The project uses a **multi-component license model**. See [LICENSE](LICENSE), [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE) and the component licenses, including [packages/mcu-debug-agent/LICENSE](packages/mcu-debug-agent/LICENSE).
 
 Where individual source files include their own license headers, those headers apply. Otherwise, follow the applicable component license.
 
