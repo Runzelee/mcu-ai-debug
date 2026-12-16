@@ -155,7 +155,13 @@ function generateItemContentHtml(item, isTopLevel) {
 function renderItemContent(contentDiv, item, isTopLevel) {
     const html = generateItemContentHtml(item, isTopLevel);
     if (contentDiv.innerHTML !== html) {
+        const restoreCommentFocus = document.hasFocus() && contentDiv.contains(document.activeElement) && document.activeElement.matches(".edit-comment");
         contentDiv.innerHTML = html;
+        if (restoreCommentFocus) {
+            // Focus the row first so :focus-within reveals the replacement button.
+            contentDiv.focus({ preventScroll: true });
+            contentDiv.querySelector(".edit-comment")?.focus({ preventScroll: true });
+        }
     }
 
     if (!isTopLevel || readOnlyTree || item.id === "dummy-msg") return;
@@ -210,7 +216,7 @@ function renderChildren(parent, children) {
 
     const keepIds = new Set();
 
-    children.forEach((item) => {
+    children.forEach((item, index) => {
         itemMap.set(item.id, item);
         keepIds.add(item.id);
 
@@ -250,7 +256,8 @@ function renderChildren(parent, children) {
             if (childContainer) childContainer.remove();
         }
 
-        ul.appendChild(li);
+        // Re-inserting an unchanged row would blur its focused control.
+        if (ul.children[index] !== li) ul.insertBefore(li, ul.children[index] ?? null);
     });
 
     existingLiMap.forEach((li, id) => {

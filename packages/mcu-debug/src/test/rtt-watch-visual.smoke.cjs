@@ -100,6 +100,19 @@ exports.run=async({vscode,api,rttConnection,uartConnection,base,port})=>{
             })()`, gdbFrame);
             assert(fullNameFits, 'The long expression should fit the name column or wrap');
 
+            const keptFocus = await evaluate(`(() => {
+                const item = ${row};
+                const win = item.ownerDocument.defaultView;
+                item.querySelector('.tree-content').focus();
+                item.querySelector('.edit-comment').focus();
+                win.dispatchEvent(new win.MessageEvent('message', {
+                    data: { type: 'updateItems', items: [{ id: item.dataset.id, value: '18', changed: true }] }
+                }));
+                return item.querySelector('.value').textContent.trim() === '18' &&
+                    item.ownerDocument.activeElement === item.querySelector('.edit-comment');
+            })()`, gdbFrame);
+            assert(keptFocus, 'Updating a watch value must keep keyboard focus on its comment button');
+
             const comment = '温度 / °C <em>采样</em> 🧪';
             vscode.window.showInputBox = async () => comment;
             await evaluate(`${button}.click()`, gdbFrame);
