@@ -502,6 +502,27 @@ export function activate(context: vscode.ExtensionContext) {
         }),
     ];
     context.subscriptions.push(...disposables);
+
+    // Tell mcu-debug we have arrived. It also pings us when it activates; this covers the other
+    // order, which is the normal one when the extension pack is installed from a remote window:
+    // mcu-debug lands on the remote and activates first, and we are installed locally afterwards.
+    // Without this it could only find out by polling, and it would tell the user we were missing
+    // while VS Code was still installing us. Must match PROXY_HELLO_CMD in mcu-debug's
+    // proxy-ext-policy.ts (the packages share no source). Failure is normal and harmless:
+    // mcu-debug may not be active yet (it pings us when it is) or not installed at all.
+    vscode.commands.executeCommand("mcu-debug.proxyHello", { version: extVersion }).then(
+        () => trace("hello.sent", { version: extVersion }),
+        (err) => {
+            // "not found" is the normal case in a remote window: the local UI host starts well
+            // before the remote one has activated mcu-debug. Its activation ping covers it.
+            if (/not found/i.test(`${err}`)) {
+                trace("hello.early", { note: "mcu-debug not active yet; its activation ping covers this" });
+            } else {
+                trace("hello.unanswered", { error: `${err}` });
+            }
+        },
+    );
+
     return {
         resolveNetworkMode,
         computeLaunchPolicy,
@@ -512,6 +533,10 @@ export function activate(context: vscode.ExtensionContext) {
 function getRemoteShhHost() {
     const authority = vscode.workspace.workspaceFolders?.[0]?.uri.authority ?? "";
     const host = authority.replace(/^ssh-remote\+/, "");
+    // Remote-SSH can encode the host as hex JSON (e.g. {"hostName":"MyHost"}) instead of the bare
+    // alias. We don't decode it yet; flag it so a failed tunnel is easy to explain.
+    const looksHexEncoded = /^(?:[0-9a-f]{2})+$/i.test(host) && host.startsWith("7b");
+    (looksHexEncoded ? traceWarn : trace)("sshHost", { authority, host, looksHexEncoded });
     return host || null;
 }
 

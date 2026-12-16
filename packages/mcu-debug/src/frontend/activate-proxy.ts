@@ -12,24 +12,39 @@
 // limitations under the License.
 
 import * as vscode from "vscode";
+import { execFile } from "child_process";
 import { logger } from "../common/logger";
+import { getHelperExecutable } from "../adapter/servers/common";
 // Generated from the Rust definitions by ts-rs (`cargo test ensure_ts_exports`) -- the
 // `--status` document is a wire type, and hand-writing it here is how the two ends drift.
 import { StatusReport } from "@mcu-debug/shared/proxy-protocol/StatusReport";
 import { StatusInfo } from "@mcu-debug/shared/proxy-protocol/StatusInfo";
-import { compareVersions, isPreReleaseVersion, PROXY_EXT_ID, PROXY_NAME, PROXY_PING_CMD, PROXY_STATUS_CMD, shouldPinInstall } from "./proxy-ext-policy";
+import {
+    isPreReleaseVersion,
+    parseProxyIdentity,
+    PROXY_EXT_ID,
+    PROXY_HELLO_CMD,
+    PROXY_NAME,
+    PROXY_PING_CMD,
+    PROXY_STATUS_CMD,
+    ProxyIdentity,
+    shouldPinInstall,
+} from "./proxy-ext-policy";
 
 export { needsProxyExtension } from "./proxy-ext-policy";
 
-const OUR_EXT_ID = "Runzelee.mcu-ai-debug";
 const NAG_DISMISSED_KEY = "mcu-debug.proxyInstallPrompt.dismissed";
+/** How long the activation-time prompt waits for the proxy to show up before asking. */
+const NAG_GRACE_MS = 30_000;
+const NAG_POLL_MS = 5_000;
 
-interface PingResult {
-    version: string;
-}
+type PingResult = ProxyIdentity;
 
 /** Set once the proxy has answered, so the hot path costs nothing after the first success. */
 let proxyReachable = false;
+
+/** Anyone currently waiting in {@link waitForProxyArrival}; resolved by the proxy's hello. */
+let helloWaiters: ((id: PingResult) => void)[] = [];
 
 /**
  * Trace every decision on the way to installing the proxy.
@@ -59,10 +74,11 @@ function trace(step: string, meta: Record<string, unknown> = {}) {
  */
 async function pingProxy(): Promise<PingResult | undefined> {
     try {
-        const res = await vscode.commands.executeCommand<PingResult | undefined>(PROXY_PING_CMD);
-        if (res && typeof res.version === "string") {
-            trace("ping.ok", { version: res.version });
-            return res;
+        const res = await vscode.commands.executeCommand<unknown>(PROXY_PING_CMD);
+        const id = parseProxyIdentity(res);
+        if (id) {
+            trace("ping.ok", { version: id.version });
+            return id;
         }
         // Answered, but not with what we expect -- an older proxy, or someone else's command.
         trace("ping.unexpected-reply", { reply: JSON.stringify(res) });
@@ -74,20 +90,25 @@ async function pingProxy(): Promise<PingResult | undefined> {
     }
 }
 
-/** Open the proxy's page in the Extensions view so the user can install it themselves. */
-async function showProxyExtensionPage(): Promise<void> {
+/** Open an extension's page in the Extensions view so the user can install or update it manually. */
+async function showExtensionPage(extId: string): Promise<void> {
     try {
-        await vscode.commands.executeCommand("extension.open", PROXY_EXT_ID);
-        trace("page.opened", { via: "extension.open" });
+        await vscode.commands.executeCommand("extension.open", extId);
+        trace("page.opened", { id: extId, via: "extension.open" });
     } catch (e) {
-        trace("page.open-failed", { via: "extension.open", error: `${e}` });
+        trace("page.open-failed", { id: extId, via: "extension.open", error: `${e}` });
         try {
-            await vscode.commands.executeCommand("workbench.extensions.search", `@id:${PROXY_EXT_ID}`);
-            trace("page.opened", { via: "workbench.extensions.search" });
+            await vscode.commands.executeCommand("workbench.extensions.search", `@id:${extId}`);
+            trace("page.opened", { id: extId, via: "workbench.extensions.search" });
         } catch (e2) {
-            trace("page.open-failed", { via: "workbench.extensions.search", error: `${e2}` });
+            trace("page.open-failed", { id: extId, via: "workbench.extensions.search", error: `${e2}` });
         }
     }
+}
+
+/** Open the proxy's page in the Extensions view so the user can install it themselves. */
+async function showProxyExtensionPage(): Promise<void> {
+    await showExtensionPage(PROXY_EXT_ID);
 }
 
 /**
@@ -124,6 +145,72 @@ function installedVersionForLog(): string {
     return ext ? `${ext.packageJSON.version}${ext.isActive ? "" : " (not yet active)"}` : "not visible from this host";
 }
 
+/**
+ * Register {@link PROXY_HELLO_CMD}, which the proxy calls as soon as it activates.
+ *
+ * The workspace extension and UI-side companion can activate in either order. Pinging
+ * finds an active companion, and hello resolves callers already waiting for one.
+ *
+ * Deliberately not in `contributes.commands` or `activationEvents`. A hello that arrives before
+ * we are active just fails on the proxy's side, which is fine: our own activation pings.
+ */
+export function registerProxyHello(context: vscode.ExtensionContext): void {
+    context.subscriptions.push(
+        vscode.commands.registerCommand(PROXY_HELLO_CMD, (arg: unknown) => {
+            const id = parseProxyIdentity(arg);
+            if (!id) {
+                trace("hello.unexpected", { arg: JSON.stringify(arg) });
+                return;
+            }
+            trace("hello.received", { version: id.version, waiters: helloWaiters.length });
+            proxyReachable = true;
+            const waiters = helloWaiters;
+            helloWaiters = [];
+            waiters.forEach((w) => w(id));
+        }),
+    );
+}
+
+/**
+ * Wait for the proxy to turn up: whichever comes first of its hello, or a ping that answers.
+ *
+ * The polling is a backstop, not the main mechanism. A proxy installed mid-session normally
+ * activates on `onStartupFinished` and says hello, but a ping also activates it (via its
+ * `onCommand:` event), which covers any case where it is installed but was never activated.
+ */
+async function waitForProxyArrival(timeoutMs: number, pollMs: number): Promise<PingResult | undefined> {
+    const start = Date.now();
+    let onHello: ((id: PingResult) => void) | undefined;
+    const hello = new Promise<PingResult>((resolve) => {
+        onHello = resolve;
+        helloWaiters.push(resolve);
+    });
+    try {
+        while (true) {
+            const pong = await pingProxy();
+            if (pong) {
+                trace("arrival.ping", { afterMs: Date.now() - start });
+                return pong;
+            }
+            const left = timeoutMs - (Date.now() - start);
+            if (left <= 0) {
+                trace("arrival.timed-out", { afterMs: Date.now() - start });
+                return undefined;
+            }
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const tick = new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), Math.min(pollMs, left))));
+            const got = await Promise.race([hello, tick]);
+            clearTimeout(timer);
+            if (got) {
+                trace("arrival.hello", { afterMs: Date.now() - start, version: got.version });
+                return got;
+            }
+        }
+    } finally {
+        helloWaiters = helloWaiters.filter((w) => w !== onHello);
+    }
+}
+
 type InstallOutcome = "verified" | "installed-not-answering" | "failed";
 
 /**
@@ -149,6 +236,16 @@ type InstallOutcome = "verified" | "installed-not-answering" | "failed";
 async function tryInstallProxy(ourVersion: string): Promise<InstallOutcome> {
     const options = { installPreReleaseVersion: isPreReleaseVersion(ourVersion), enable: true };
     trace("install.begin", { ourVersion, preRelease: options.installPreReleaseVersion });
+
+    // Recheck after the dialog: the user may have installed the proxy while it was open.
+    const already = await pingProxy();
+    if (already) {
+        trace("install.already-present", { version: already.version });
+        if (already.version !== ourVersion) {
+            void reportVersionMismatch(already.version, ourVersion);
+        }
+        return "verified";
+    }
 
     let installedSomething = false;
     for (const id of [PROXY_EXT_ID, `${PROXY_EXT_ID}@${ourVersion}`]) {
@@ -201,60 +298,19 @@ async function offerReload(reason: string, message: string): Promise<void> {
     }
 }
 
-/**
- * Explain a version mismatch in terms of whichever side is actually behind.
- *
- * The two extensions are published in lockstep, so a mismatch means one of them did not update.
- * Which one decides both the message and the remedy, and getting it backwards sends the user to
- * fix the wrong machine:
- *
- * - **Proxy behind us.** It lives on the UI side; updating it is the local, obvious action, and
- *   a reload is usually all it takes once VS Code has fetched it.
- * - **We are behind the proxy.** This is the confusing one. In a remote window *we* are the
- *   extension installed on the far side — in WSL, in the container, on the SSH host — and that
- *   is the copy that is stale. Nothing about the proxy needs touching, and a reload will not
- *   help; the workspace-side MCU-Debug has to be updated. We never fix this by downgrading the
- *   proxy: that would roll back the machine the user is sitting at to satisfy a stale extension
- *   somewhere else.
- */
 async function reportVersionMismatch(proxyVersion: string, ourVersion: string): Promise<void> {
-    const cmp = compareVersions(proxyVersion, ourVersion);
-    const pair = `${PROXY_NAME} is ${proxyVersion}, MCU-Debug is ${ourVersion}`;
-
-    if (cmp < 0) {
-        trace("mismatch.proxy-behind", { proxy: proxyVersion, ours: ourVersion });
-        void offerReload("proxy-behind", `${pair}. The proxy is out of date; updating it and reloading this window should settle it.`);
-        return;
-    }
-    if (cmp > 0) {
-        const where = vscode.env.remoteName ? ` in this ${vscode.env.remoteName} window` : "";
-        trace("mismatch.we-are-behind", { proxy: proxyVersion, ours: ourVersion, remote: vscode.env.remoteName ?? "local" });
-        const choice = await vscode.window.showWarningMessage(
-            `${pair}. The copy of MCU-Debug installed${where} is the one that is out of date — ` +
-                `the proxy runs on your local machine and has already updated. Update MCU-Debug there; reloading alone will not help.`,
-            "Update MCU-Debug",
-        );
-        trace("mismatch.choice", { choice: choice ?? "dismissed" });
-        if (choice === "Update MCU-Debug") {
-            try {
-                await vscode.commands.executeCommand("extension.open", OUR_EXT_ID);
-            } catch (e) {
-                trace("mismatch.open-failed", { error: `${e}` });
-            }
-        }
-        return;
-    }
-    // Versions differ as strings but do not compare -- say so plainly rather than guess a side.
-    trace("mismatch.incomparable", { proxy: proxyVersion, ours: ourVersion });
-    void offerReload("version-incomparable", `${pair}. These are published as a matched pair; reloading the window picks up an updated extension.`);
+    trace("mismatch.detected", { proxy: proxyVersion, ours: ourVersion });
+    await vscode.window.showWarningMessage(
+        `${PROXY_NAME} is ${proxyVersion}, and MCU AI Debug is ${ourVersion}. ` +
+            `Install the matching ${ourVersion} companion build from this fork on the probe host and reload this window.`,
+    );
 }
 
 /**
  * Ensure the proxy extension is present and reachable before a launch that needs it.
  *
  * Returns false only when the user cannot debug: not installed and not installed on request.
- * A version mismatch warns and proceeds — a mismatched proxy usually still works, and refusing
- * to start would be a worse outcome than trying.
+ * The launch path checks the Probe Agent version when it connects.
  */
 export async function ensureProxyForLaunch(ourVersion: string): Promise<boolean> {
     if (proxyReachable) {
@@ -267,13 +323,7 @@ export async function ensureProxyForLaunch(ourVersion: string): Promise<boolean>
         proxyReachable = true;
         if (pong.version !== ourVersion) {
             trace("launch.version-mismatch", { proxy: pong.version, ours: ourVersion });
-            // Nothing is broken yet, so do not block: just explain, and offer the reload that
-            // fixes the usual cause (one of the pair was updated while the window stayed open).
-            void offerReload(
-                "version-mismatch",
-                `The ${PROXY_NAME} extension is version ${pong.version} but MCU-Debug is ${ourVersion}. ` +
-                    `They are published as a matched pair. If debugging misbehaves, reloading the window picks up the updated extension.`,
-            );
+            void reportVersionMismatch(pong.version, ourVersion);
         }
         trace("launch.ok", { proxyVersion: pong.version });
         return true;
@@ -314,9 +364,8 @@ export async function ensureProxyForLaunch(ourVersion: string): Promise<boolean>
  * One-time nudge at activation, before anything is broken.
  *
  * The whole failure mode this guards against is discovering the proxy is missing at the moment
- * you press F5. Asking early — even in a local window, where it is not needed yet — means the
- * extension is already in place the first time a workspace turns out to be remote. It installs
- * locally either way, being `ui`-kind.
+ * you press F5. Only called in a remote window: a local window starts the agent from our own
+ * bin/ and never needs the proxy, so asking there only made an optional extension look required.
  *
  * Dismissal is remembered in global state, not workspace state: it is a statement about this
  * user's setup, not about one folder. It suppresses only this reminder — {@link
@@ -327,11 +376,12 @@ export async function promptProxyInstallOnce(context: vscode.ExtensionContext): 
         trace("nag.suppressed", { reason: "dont-ask-again" });
         return;
     }
-    trace("nag.begin", { remote: vscode.env.remoteName ?? "local" });
     const ourVersion = context.extension.packageJSON.version as string;
-    // Short wait, not a single ping: this runs during our own activation, and the proxy may not
-    // have activated yet on its host. A false negative here nags someone who already has it.
-    const pong = await waitForProxy(4, 500);
+    trace("nag.begin", { remote: vscode.env.remoteName ?? "local" });
+    // A long, quiet wait rather than a quick ping: the proxy may not have activated yet on its
+    // host, and a false negative here nags someone who already has it. The hello usually ends
+    // this early; the timeout only matters when the proxy really is absent.
+    const pong = await waitForProxyArrival(NAG_GRACE_MS, NAG_POLL_MS);
     if (pong) {
         proxyReachable = true;
         trace("nag.not-needed", { reason: "already-installed", version: pong.version });
@@ -393,6 +443,32 @@ export async function promptProxyInstallOnce(context: vscode.ExtensionContext): 
  * It deliberately reports the *ping* result rather than anything from `vscode.extensions`,
  * because that is the only view that is true across extension hosts.
  */
+/**
+ * Run `mcu-debug-agent proxy --status` from our own bin/ and parse its report.
+ *
+ * Only valid in a local window, where the agent and this extension share a machine. Same
+ * contract as the proxy extension's `proxyStatus()`: a client mode that never starts an
+ * agent, and an empty report when none is running.
+ */
+function localProxyStatus(extensionPath: string): Promise<StatusReport> {
+    return new Promise<StatusReport>((resolve, reject) => {
+        let exe: string;
+        try {
+            exe = getHelperExecutable(extensionPath);
+        } catch (e) {
+            reject(e);
+            return;
+        }
+        execFile(exe, ["proxy", "--status"], { timeout: 5000, windowsHide: true }, (err, stdout, stderr) => {
+            try {
+                resolve(JSON.parse(stdout) as StatusReport);
+            } catch {
+                reject(new Error(`'mcu-debug-agent proxy --status' returned no JSON${err ? ` (${err.message})` : ""}: ${stderr || stdout}`));
+            }
+        });
+    });
+}
+
 /** `<n>h <n>m` / `<n>m` — uptime in the form someone reads rather than counts. */
 function formatUptime(secs: number | undefined): string {
     if (typeof secs !== "number" || secs < 0) {
@@ -415,32 +491,47 @@ function formatUptime(secs: number | undefined): string {
  * from has been replaced since it started, which is the one that explains "I installed a new
  * build and nothing changed".
  *
- * Only the proxy extension can answer, so a missing one is reported as exactly that rather
- * than as a failure, and points at the command that deals with it.
+ * In a local window we run the agent's `--status` ourselves. In a remote window only the proxy
+ * extension can answer, so a missing one is reported as exactly that rather than as a
+ * failure, and points at the command that deals with it.
  */
 export async function probeAgentStatusCommand(context: vscode.ExtensionContext): Promise<void> {
     const ourVersion = context.extension.packageJSON.version as string;
     trace("agentStatus.begin", { ourVersion, remote: vscode.env.remoteName ?? "local" });
 
-    // Ping first: without it, a missing proxy extension surfaces as "command not found",
-    // which reads like a bug in MCU-Debug rather than an extension that is not installed.
-    const pong = await pingProxy();
-    if (!pong) {
-        trace("agentStatus.proxy-unreachable");
-        const choice = await vscode.window.showWarningMessage(`The '${PROXY_NAME}' extension is not reachable, so there is no Probe Agent to report on.`, "Check Proxy Extension");
-        if (choice) {
-            await vscode.commands.executeCommand("mcu-debug.checkProxyExtension");
-        }
-        return;
-    }
-
+    // In a local window the agent runs on this machine, from our own bin/, so we can ask it
+    // ourselves. Only a remote window has to go through the proxy extension.
     let report: StatusReport | undefined;
-    try {
-        report = await vscode.commands.executeCommand<StatusReport>(PROXY_STATUS_CMD);
-    } catch (e) {
-        trace("agentStatus.failed", { error: `${e}` });
-        void vscode.window.showErrorMessage(`Could not read Probe Agent status: ${e}`);
-        return;
+    let source: string;
+    if (!vscode.env.remoteName) {
+        source = `MCU-Debug ${ourVersion}`;
+        try {
+            report = await localProxyStatus(context.extensionPath);
+        } catch (e) {
+            trace("agentStatus.failed", { error: `${e}`, via: "local" });
+            void vscode.window.showErrorMessage(`Could not read Probe Agent status: ${e}`);
+            return;
+        }
+    } else {
+        // Ping first: without it, a missing proxy extension surfaces as "command not found",
+        // which reads like a bug in MCU-Debug rather than an extension that is not installed.
+        const pong = await pingProxy();
+        if (!pong) {
+            trace("agentStatus.proxy-unreachable");
+            const choice = await vscode.window.showWarningMessage(`The '${PROXY_NAME}' extension is not reachable, so there is no Probe Agent to report on.`, "Check Proxy Extension");
+            if (choice) {
+                await vscode.commands.executeCommand("mcu-debug.checkProxyExtension");
+            }
+            return;
+        }
+        source = `${PROXY_NAME} ${pong.version}`;
+        try {
+            report = await vscode.commands.executeCommand<StatusReport>(PROXY_STATUS_CMD);
+        } catch (e) {
+            trace("agentStatus.failed", { error: `${e}` });
+            void vscode.window.showErrorMessage(`Could not read Probe Agent status: ${e}`);
+            return;
+        }
     }
 
     const instances = report?.instances ?? [];
@@ -449,7 +540,8 @@ export async function probeAgentStatusCommand(context: vscode.ExtensionContext):
     if (instances.length === 0) {
         // Not a problem. The agent is started on demand and exits when idle, so "none" is
         // the normal state between debug sessions.
-        void vscode.window.showInformationMessage(`No Probe Agent is running. One starts automatically when a debug session needs it. (${PROXY_NAME} ${pong.version})`);
+        const logNote = report?.log_dir ? ` Logs: ${report.log_dir}` : "";
+        void vscode.window.showInformationMessage(`No Probe Agent is running. One starts automatically when a debug session needs it.${logNote} (${source})`);
         return;
     }
 
@@ -470,7 +562,8 @@ export async function probeAgentStatusCommand(context: vscode.ExtensionContext):
             i.serial_ports?.length ? `${i.serial_ports.length} serial port(s)` : undefined,
             i.exe?.replaced_since_start ? "EXECUTABLE REPLACED since start" : undefined,
         ];
-        return parts.filter(Boolean).join("  •  ");
+        const summary = parts.filter(Boolean).join("  •  ");
+        return i.log_file ? `${summary}\n    log: ${i.log_file}` : summary;
     });
 
     const stale = instances.filter((i) => i.exe?.replaced_since_start);

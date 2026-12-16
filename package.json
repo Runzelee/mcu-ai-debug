@@ -44,6 +44,7 @@
     "typecheck:cockpit": "npm --prefix packages/mcu-debug/src/webviews/cockpit --workspaces=false run typecheck"
   },
   "devDependencies": {
+    "cross-spawn": "^7.1.2",
     "esbuild": "^0.28.0",
     "typescript": "6.0.3",
     "typescript-strict-plugin": "^2.4.4",

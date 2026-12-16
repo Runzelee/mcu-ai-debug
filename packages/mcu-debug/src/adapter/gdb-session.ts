@@ -33,7 +33,7 @@ import { MemoryRequests } from "./memory";
 import { gitCommitHash, pkgJsonVersion } from "../commit-hash";
 import { adapterIdentityLine } from "./session-identity";
 import { ScopeMask, VariableScope, getVariableClass } from "./var-scopes";
-import { RegisterClientResponse, SetExpressionLiveResponse, SetVariableLiveResponse, UnregisterClientResponse, LiveWatchClientReadyResponse } from "./custom-requests";
+import { RegisterClientResponse, SetExpressionLiveResponse, SetVariableLiveResponse, UnregisterClientResponse, LiveWatchClientReadyResponse, WriteMemoryArgumentsMcuDebug } from "./custom-requests";
 import { TargetInfo } from "./target-info";
 import { RttBufferManager, RttTcpServer } from "./rtt-builtin";
 import { RttProxyBridge } from "./rtt-proxy-bridge";
@@ -86,6 +86,21 @@ export class GDBDebugSession extends SeqDebugSession {
     private static sessionsServed = 0;
     public memoryRequests: MemoryRequests;
     public suppressStoppedEvents: boolean = true;
+    private transientSuppressStoppedCount: number = 0;
+
+    public pushSuppressStoppedEvents(): void {
+        this.transientSuppressStoppedCount++;
+    }
+
+    public popSuppressStoppedEvents(): void {
+        if (this.transientSuppressStoppedCount > 0) {
+            this.transientSuppressStoppedCount--;
+        }
+    }
+
+    private isStoppedEventSuppressed(): boolean {
+        return this.suppressStoppedEvents || this.transientSuppressStoppedCount > 0;
+    }
     public continuing: boolean = false;
     configurationDone: boolean = false;
     public fileMap: Map<string, number> = new Map();
@@ -243,6 +258,7 @@ export class GDBDebugSession extends SeqDebugSession {
             }, 100);
 
             this.endSession = true;
+            this.emit("sessionEnding");
             const doTerminate = !!args.terminateDebuggee;
             const doDetach = !doTerminate && !args.suspendDebuggee;
             this.debugHelper.dispose();
@@ -377,14 +393,10 @@ export class GDBDebugSession extends SeqDebugSession {
     protected async setBreakPointsRequest(response: DebugProtocol.SetBreakpointsResponse, args: DebugProtocol.SetBreakpointsArguments, request?: DebugProtocol.Request): Promise<void> {
         try {
             response.body = { breakpoints: [] };
-            this.suppressStoppedEvents = this.isRunning();
             await this.bkptManager.setBreakPointsRequest(response, args, request);
             this.sendResponse(response);
         } catch (e) {
             this.handleErrResponse(response, `SetBreakPoints request failed: ${e}`);
-        } finally {
-            this.suppressStoppedEvents = false;
-            Promise.resolve();
         }
     }
     protected async setFunctionBreakPointsRequest(
@@ -394,14 +406,10 @@ export class GDBDebugSession extends SeqDebugSession {
     ): Promise<void> {
         try {
             response.body = { breakpoints: [] };
-            this.suppressStoppedEvents = this.isRunning();
             await this.bkptManager.setFunctionBreakPointsRequest(response, args, request);
             this.sendResponse(response);
         } catch (e) {
             this.handleErrResponse(response, `SetFunctionBreakPoints request failed: ${e}`);
-        } finally {
-            this.suppressStoppedEvents = false;
-            Promise.resolve();
         }
     }
     protected setExceptionBreakPointsRequest(response: DebugProtocol.SetExceptionBreakpointsResponse, args: DebugProtocol.SetExceptionBreakpointsArguments, request?: DebugProtocol.Request): void {
@@ -825,18 +833,30 @@ export class GDBDebugSession extends SeqDebugSession {
     }
     protected async setDataBreakpointsRequest(response: DebugProtocol.SetDataBreakpointsResponse, args: DebugProtocol.SetDataBreakpointsArguments, request?: DebugProtocol.Request): Promise<void> {
         try {
-            this.suppressStoppedEvents = this.isRunning();
+            response.body = { breakpoints: [] };
             await this.bkptManager.setDataBreakPointsRequest(response, args);
             this.sendResponse(response);
         } catch (e) {
             this.handleErrResponse(response, `SetDataBreakpoints request failed: ${e}`);
-        } finally {
-            this.suppressStoppedEvents = false;
-            Promise.resolve();
         }
     }
 
+    // Memory requests -- the standard DAP ones, used as-is by any client (VS Code's memory view, the
+    // peripheral viewer, other extensions):
+    // - The live GDB serves them whenever it exists, stopped or running. While running it is the only
+    //   way to read at all; at a stop it is idle, which keeps these reads out of the burst of requests
+    //   VS Code sends at every stop.
+    // - Without it, the main GDB serves them, at a stop only.
+    // - Reads need no permission. A *write* while the target runs changes firmware behaviour mid-flight,
+    //   so it is refused unless the client opts in with `allowWhileRunning: true` -- a hex editor that
+    //   used to get "busy" must not start writing into a running chip. Other adapters ignore the
+    //   unknown field, so a client can always send it.
+    // `readMemoryLive` / `writeMemoryLive` are kept as aliases for clients written against them.
     protected async readMemoryRequest(response: DebugProtocol.ReadMemoryResponse, args: DebugProtocol.ReadMemoryArguments, request?: DebugProtocol.Request): Promise<void> {
+        if (this.liveWatchMonitor.enabled()) {
+            response.body = { address: args.memoryReference, unreadableBytes: 0, data: "" };
+            return await this.liveWatchMonitor.readMemoryRequest(response, args);
+        }
         if (this.isBusy()) {
             this.busyError(response, request || args, false);
             return;
@@ -844,15 +864,25 @@ export class GDBDebugSession extends SeqDebugSession {
         await this.memoryRequests.readMemoryRequest(response, args);
     }
 
-    protected async writeMemoryRequest(response: DebugProtocol.WriteMemoryResponse, args: DebugProtocol.WriteMemoryArguments, request?: DebugProtocol.Request): Promise<void> {
-        if (this.isBusy()) {
+    protected async writeMemoryRequest(response: DebugProtocol.WriteMemoryResponse, args: WriteMemoryArgumentsMcuDebug, request?: DebugProtocol.Request): Promise<void> {
+        const running = this.isBusy();
+        if (running && !args.allowWhileRunning) {
+            this.handleErrResponse(response, "The target is running. To write to memory while it runs, set allowWhileRunning: true in the writeMemory arguments.");
+            return;
+        }
+        if (this.liveWatchMonitor.enabled()) {
+            response.body = { bytesWritten: 0 };
+            return await this.liveWatchMonitor.writeMemoryRequest(response, args);
+        }
+        if (running) {
+            // Opted in, but only the live GDB can write while the target runs.
             this.busyError(response, request || args, false);
             return;
         }
         await this.memoryRequests.writeMemoryRequest(response, args);
     }
 
-    protected async customRequest(command: string, response: DebugProtocol.Response, args: any) {
+    protected async customRequest(command: string, response: DebugProtocol.Response, args: any, request?: DebugProtocol.Request) {
         const retFunc = () => {
             this.handleErrResponse(response, `Debugger is busy. Cannot process custom request '${command}' now.`);
         };
@@ -861,28 +891,13 @@ export class GDBDebugSession extends SeqDebugSession {
             return retFunc();
         }
 
-        const isBusy = this.isBusy();
         switch (command) {
-            case "readMemoryLive": {
-                const rsp: DebugProtocol.ReadMemoryResponse = {
-                    ...response,
-                    body: {
-                        address: args.address,
-                        unreadableBytes: 0,
-                        data: "",
-                    },
-                };
-                return await this.liveWatchMonitor.readMemoryRequest(rsp, args);
-            }
-            case "writeMemoryLive": {
-                const wrsp: DebugProtocol.WriteMemoryResponse = {
-                    ...response,
-                    body: {
-                        bytesWritten: 0,
-                    },
-                };
-                return await this.liveWatchMonitor.writeMemoryRequest(wrsp, args);
-            }
+            case "readMemoryLive":
+                // Alias, kept for clients written against it: the standard request now does the same.
+                return this.readMemoryRequest(response, args, request);
+            case "writeMemoryLive":
+                // Alias: always allowed while running, as it always was.
+                return this.writeMemoryRequest(response, { ...args, allowWhileRunning: true }, request);
             case "registerClient": {
                 const rsp: RegisterClientResponse = {
                     ...response,
@@ -1089,14 +1104,10 @@ export class GDBDebugSession extends SeqDebugSession {
     ): Promise<void> {
         try {
             response.body = { breakpoints: [] };
-            this.suppressStoppedEvents = this.isRunning();
             await this.bkptManager.setInstructionBreakPointsRequest(response, args);
             this.sendResponse(response);
         } catch (e) {
             this.handleErrResponse(response, `SetBreakPoints request failed: ${e}`);
-        } finally {
-            this.suppressStoppedEvents = false;
-            Promise.resolve();
         }
     }
 
@@ -1503,7 +1514,7 @@ export class GDBDebugSession extends SeqDebugSession {
                 await startServerPromise;
             } catch (e) {
                 const msg = "\nMake sure that the GDB server is configured correctly. See 'MCU Debug -> gdb-server' tab for details.\n";
-                return finishWithError(`Failed to start debug server: ${formatThrown(e)}${msg}`);
+                return finishWithError(`Failed to start debug server(${this.args.servertype ?? "unknown"}): ${formatThrown(e)}${msg}`);
             }
             reportTime("GDB Server Ready");
             await gdbPreConnectPromise;
@@ -1627,9 +1638,26 @@ export class GDBDebugSession extends SeqDebugSession {
             // Serial ports are not opened from here any more. Clients open them before they launch the
             // adapter, so the ports attach before the target runs and no output is lost.
 
-            // This part of the process happens after we have sent the initialized event
-            // and responded to the launch/attach request. Or else, configrationDoneRequest
-            // will never happen
+            // Wait for configurationDone before running postStartServer()/runSessionModeCommands().
+            // After InitializedEvent, the client sends its initial set*Breakpoints requests and then
+            // configurationDone. Running postStartSessionCommands (e.g. `stepi`) concurrently with
+            // those requests races BreakpointManager.executeWhileStopped() while the target is briefly
+            // running, turning a single step into an interrupt + continue.
+            if (!this.configurationDone && !this.endSession) {
+                await new Promise<void>((resolve) => {
+                    const onDone = () => {
+                        this.off("configurationDone", onDone);
+                        this.off("sessionEnding", onDone);
+                        resolve();
+                    };
+                    this.once("configurationDone", onDone);
+                    this.once("sessionEnding", onDone);
+                });
+            }
+            if (this.endSession) {
+                return;
+            }
+
             await this.postStartServer();
 
             // Following can be deferred to configurationDone
@@ -1837,6 +1865,7 @@ export class GDBDebugSession extends SeqDebugSession {
         const isReset = this.args.pvtSessionMode === SessionMode.Reset;
         const isLaunch = this.args.pvtSessionMode === SessionMode.Launch;
         let needsDelay = false;
+        let stateChanged = 0;
 
         try {
             const swoRttCommands = this.serverSession.serverController.swoAndRTTCommands();
@@ -1882,15 +1911,52 @@ export class GDBDebugSession extends SeqDebugSession {
             }
         }
 
-        try {
-            await this.sendCommandsWithWait(commands);
-        } catch (e) {
-            this.handleMsg(Stderr, `mcu-debug: Warning: Failed to run post start session commands (e.g. runToEntryPoint): ${formatThrown(e)}\n`);
-        }
-        this.suppressStoppedEvents = false;
-
+        const onRunning = () => {
+            if (this.args.debugFlags.anyFlags) {
+                this.handleMsg(Stderr, `mcu-debug: State changed to running after during post Start/Reset session commands\n`);
+            }
+            stateChanged++;
+        };
+        const onStopped = () => {
+            if (this.args.debugFlags.anyFlags) {
+                this.handleMsg(Stderr, `mcu-debug: State changed to stopped after during post Start/Reset session commands\n`);
+            }
+            stateChanged--;
+        };
         if (needsDelay) {
-            await new Promise((resolve) => setTimeout(resolve, 100)); // Small delay to allow GDB to process commands
+            // If there are commands in postStart/ResetSessionCommands, they can change the state of
+            // the debugger and some things like step/stepi may need a longer wait to complete.
+            this.gdbInstance.on("running", onRunning);
+            this.gdbInstance.on("stopped", onStopped);
+        }
+
+        try {
+            try {
+                await this.sendCommandsWithWait(commands);
+            } catch (e) {
+                this.handleMsg(Stderr, `mcu-debug: Warning: Failed to run post start session commands (e.g. runToEntryPoint): ${formatThrown(e)}\n`);
+            }
+
+            if (needsDelay) {
+                await new Promise((resolve) => setTimeout(resolve, 200)); // Small delay to allow GDB & gdb-server to process commands
+                if (stateChanged !== 0 || this.isRunning()) {
+                    if (this.args.debugFlags.anyFlags) {
+                        this.handleMsg(Stderr, `mcu-debug: Waiting additional time for Start/Reset session commands to complete\n`);
+                    }
+                    let delay = 0;
+                    // Wait until stateChanged becomes 0 and target settles or we reach the maximum delay
+                    while (delay < 1000 && (stateChanged !== 0 || this.isRunning())) {
+                        await new Promise((resolve) => setTimeout(resolve, 100));
+                        delay += 100;
+                    }
+                }
+            }
+        } finally {
+            if (needsDelay) {
+                this.gdbInstance.off("running", onRunning);
+                this.gdbInstance.off("stopped", onStopped);
+            }
+            this.suppressStoppedEvents = false;
         }
         if (needsContinue) {
             this.sendContinueWhenPossible().catch((e) => {
@@ -1965,7 +2031,7 @@ export class GDBDebugSession extends SeqDebugSession {
     async stopEvent(record: GdbMiRecord | undefined, reason?: string) {
         this.lastStoppedThreadId = record ? parseInt((record.result as any)["thread-id"] ?? "1") : 1;
         this.lastThreadsInfo = parseStoppedThreadInfo(record);
-        if (this.suppressStoppedEvents) {
+        if (this.isStoppedEventSuppressed()) {
             return;
         }
         let doNotify = !this.args.noDebug;

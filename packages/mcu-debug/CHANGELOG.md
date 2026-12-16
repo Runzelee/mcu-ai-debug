@@ -84,6 +84,23 @@
 
 Upstream release history
 
+## [v0.2.1] - 2026-12-16
+
+- **Fixed**: Race condition between setting breakpoints and running post-start/reset session commands (e.g., `stepi`) that change target state while continuing for `runToEntryPoint`, which could prevent the debugger from stopping at the entry point or trigger repeated interrupt/continue loops.
+- **Improved**: Probe Agent status reporting (`mcu-debug-agent proxy --status` and `MCU-Debug Developer: Show Probe Agent Status`) now includes the path to the current daemon log file and log directory to make troubleshooting easier.
+- **Improved**: Remote version-mismatch prompt now triggers an in-place extension update (`Update MCU-Debug`) followed by a window reload prompt, instead of only opening the extension page.
+- **Improved**: Telemetry notice dialog now lets you explicitly choose `Allow`, `What's collected`, or `Disable`, and re-prompts on reload if dismissed without making a choice.
+
+## [v0.2.0] - 2026-12-15
+
+- [Issue #10](https://github.com/mcu-debug/mcu-debug/issues/10) Change in packaging. mcu-debug extension is now an extension pack which will auto install the proxy. This will work fine on local setups but there is no way to test how this works on remote setups (WSL/Container/SSH) until the extension is published in the marketplace.
+- The proxy excutable is now called `mcu-debug-agent`. It is used both for local and remote debug scenarios. It is still a requirement to have both the main and the proxy extension versions be the same.
+
+## [v0.1.21] - 2026-10-14
+
+- Bugfix: A debug session that does not use any kind of remote host (WSL, Docker, etc.) should not require
+  a proxy extension to be installed. This is fixed. Partial fix for [Issue #10](https://github.com/mcu-debug/mcu-debug/issues/10)
+
 ## [v0.1.20] - 2026-10-14
 
 ### General
