@@ -126,7 +126,7 @@ exports.run = async () => {
         type: "socket",
         decoder: {
             port: 0,
-            tcpPort: String(rttServer.address().port),
+            pvtTcpPort: String(rttServer.address().port),
             type: "console",
             label: "buzzer_debug",
             encoding: "utf8",
@@ -362,8 +362,9 @@ exports.run = async () => {
     const { PassThrough } = require("node:stream");
     let independent;
     cp.spawn = (program, args, options) => {
+        // Resolving the launch configuration starts the local probe agent before the CLI.
+        if (!args?.[0]?.endsWith("/dist/mcu-debug-cli.js")) return originalSpawn(program, args, options);
         assert.equal(program, "node");
-        assert(args[0].endsWith("/dist/mcu-debug-cli.js"));
         const configFile = args[args.indexOf("--json") + 1];
         independent = { config: JSON.parse(fs.readFileSync(configFile, "utf8")).configurations[0], options };
         const child = new EventEmitter();
