@@ -1,7 +1,7 @@
 {
   "name": "mcu-ai-debug",
   "publisher": "Runzelee",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "preview": false,
   "description": "MCU debugger with CLI AI cockpit, Live Watch graphing and recording; legacy MCP available as an opt-in.",
   "displayName": "MCU-AI-Debug",

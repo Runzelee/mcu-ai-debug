@@ -1,5 +1,14 @@
 # Change Log
 
+## 0.1.6 - 2026-12-16
+
+- Long GDB Live Watch expressions now wrap in the sidebar. Add a workspace comment to a watch to record units or explain a value. Keyboard focus stays on the comment button during updates. Thanks to @didididieee for [#1](https://github.com/Runzelee/mcu-ai-debug/pull/1).
+- Use `!!watch` to inspect variables in the current frame at each stop and `!!live-watch` to track globals while the target runs. The CLI saves watch lists per launch configuration and supports batch mode.
+- Built-in RTT now defaults to the Rust engine with a TypeScript fallback. Select an engine with `rttConfig.engine`. Existing `useBuiltinRTT` settings still work.
+- Read memory through live GDB when available. Standard memory writes to a running target now require explicit opt-in with `allowWhileRunning`.
+- Fix breakpoint timing during startup, Windows path substitution and GDB server cleanup. Use `preConnectCommands` to run commands before connecting.
+- Sync with [MCU Debug v0.2.1](https://github.com/mcu-debug/mcu-debug/tree/0429a53) and bundle the renamed `mcu-debug-agent` runtime for Linux, macOS and Windows.
+
 ## 0.1.5 - 2026-10-02
 
 - Make mcu-ai-debug CLI and Cockpit share F5 sessions by default, with independent mode and per-window/session selection.
